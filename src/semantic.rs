@@ -324,7 +324,12 @@ impl Analyzer {
                     self.require_assignable(expected, actual, value.span, "赋值");
                 }
             }
-            StatementKind::Output { value } | StatementKind::Expression(value) => {
+            StatementKind::Output { values } => {
+                for value in values {
+                    self.check_expression(value, scope);
+                }
+            }
+            StatementKind::Expression(value) => {
                 self.check_expression(value, scope);
             }
             StatementKind::Step { target, .. } => {

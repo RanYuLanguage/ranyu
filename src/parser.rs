@@ -313,10 +313,7 @@ impl<'tokens> Parser<'tokens> {
         } else if self.at_keyword(Keyword::Assign) {
             self.parse_assignment()?
         } else if self.at_keyword(Keyword::Output) {
-            self.advance();
-            StatementKind::Output {
-                value: self.parse_expression()?,
-            }
+            self.parse_output()?
         } else if self.at_keyword(Keyword::Break) {
             self.advance();
             StatementKind::Break
@@ -389,6 +386,16 @@ impl<'tokens> Parser<'tokens> {
         self.expect_keyword(Keyword::Equal, "赋值目标后需要“等于”")?;
         let value = self.parse_expression()?;
         Ok(StatementKind::Assignment { target, value })
+    }
+
+    fn parse_output(&mut self) -> ParseResult<StatementKind> {
+        self.expect_keyword(Keyword::Output, "输出语句必须以“输出”开始")?;
+        self.consume_punctuation(Punctuation::Colon);
+        let mut values = vec![self.parse_expression()?];
+        while self.consume_punctuation(Punctuation::ArgumentSeparator) {
+            values.push(self.parse_expression()?);
+        }
+        Ok(StatementKind::Output { values })
     }
 
     fn parse_end_program(&mut self) -> ParseResult<StatementKind> {
@@ -1205,11 +1212,12 @@ mod tests {
     #[test]
     fn preserves_expression_precedence_and_normalizes_symbol_operators() {
         let program = parse_ok("输出1+2*3大于等于7并且非假。\n");
-        let StatementKind::Output { value } =
+        let StatementKind::Output { values } =
             &anonymous_body(&program, 0).blocks[0].statements[0].kind
         else {
             panic!("应为输出语句");
         };
+        let value = &values[0];
         let ExpressionKind::Binary {
             operator: BinaryOperator::And,
             left,
@@ -1237,11 +1245,12 @@ mod tests {
     #[test]
     fn splits_string_text_and_interpolated_identifiers() {
         let program = parse_ok("输出“甲《结果》乙《‘如【右单引号】果’》”。\n");
-        let StatementKind::Output { value } =
+        let StatementKind::Output { values } =
             &anonymous_body(&program, 0).blocks[0].statements[0].kind
         else {
             panic!("应为输出语句");
         };
+        let value = &values[0];
         let ExpressionKind::Literal(Literal::String(string)) = &value.kind else {
             panic!("应为字符串字面量");
         };
@@ -1260,11 +1269,12 @@ mod tests {
     #[test]
     fn decodes_chinese_string_escapes_without_creating_interpolations() {
         let program = parse_ok("输出“甲【换行】【制表】【【】【】】【《】结果》【”】乙”。\n");
-        let StatementKind::Output { value } =
+        let StatementKind::Output { values } =
             &anonymous_body(&program, 0).blocks[0].statements[0].kind
         else {
             panic!("应为输出语句");
         };
+        let value = &values[0];
         let ExpressionKind::Literal(Literal::String(string)) = &value.kind else {
             panic!("应为字符串字面量");
         };
@@ -1299,6 +1309,37 @@ mod tests {
             call.destination.as_ref().map(|name| name.kind.name()),
             Some("结果")
         );
+    }
+
+    #[test]
+    fn parses_output_items_as_one_statement() {
+        let program = parse_ok("输出“变量A的值为”、A、“。”。\n");
+        let statements = &anonymous_body(&program, 0).blocks[0].statements;
+        assert_eq!(statements.len(), 1);
+        let StatementKind::Output { values } = &statements[0].kind else {
+            panic!("应为输出语句");
+        };
+        assert_eq!(values.len(), 3);
+        assert!(matches!(
+            values[0].kind,
+            ExpressionKind::Literal(Literal::String(_))
+        ));
+        assert!(matches!(values[1].kind, ExpressionKind::Identifier(_)));
+        assert!(matches!(
+            values[2].kind,
+            ExpressionKind::Literal(Literal::String(_))
+        ));
+
+        let colon_program = parse_ok("输出：“内容”。\n");
+        let StatementKind::Output { values } =
+            &anonymous_body(&colon_program, 0).blocks[0].statements[0].kind
+        else {
+            panic!("紧邻冒号形式应为输出语句");
+        };
+        assert_eq!(values.len(), 1);
+
+        parse_ok("输出 ：“空格”。\n");
+        parse_ok("输出【注释：忽略】 ：“注释”。\n");
     }
 
     #[test]
@@ -1396,9 +1437,10 @@ mod tests {
         else {
             panic!("应为无限循环");
         };
-        let StatementKind::Output { value } = &body.statements[0].kind else {
+        let StatementKind::Output { values } = &body.statements[0].kind else {
             panic!("循环体应输出表达式");
         };
+        let value = &values[0];
         assert!(matches!(
             value.kind,
             ExpressionKind::Binary {

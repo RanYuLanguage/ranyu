@@ -126,7 +126,7 @@ pub enum StatementKind {
         value: Expression,
     },
     Output {
-        value: Expression,
+        values: Vec<Expression>,
     },
     Step {
         target: Identifier,
@@ -415,7 +415,12 @@ mod tests {
             })),
             span(26, 34),
         );
-        let output = Spanned::new(StatementKind::Output { value: message }, span(24, 34));
+        let output = Spanned::new(
+            StatementKind::Output {
+                values: vec![message],
+            },
+            span(24, 34),
+        );
         let branch = ConditionalBranch {
             condition,
             body: Block {

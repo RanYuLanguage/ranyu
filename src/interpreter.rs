@@ -184,9 +184,11 @@ impl<'program> Interpreter<'program> {
                 self.assign(target, value)?;
                 Ok(Flow::Next)
             }
-            StatementKind::Output { value } => {
-                let value = self.evaluate(value)?;
-                self.output.push_str(&value.to_string());
+            StatementKind::Output { values } => {
+                for value in values {
+                    let value = self.evaluate(value)?;
+                    self.output.push_str(&value.to_string());
+                }
                 Ok(Flow::Next)
             }
             StatementKind::Step { target, operator } => {
@@ -834,6 +836,20 @@ mod tests {
     }
 
     #[test]
+    fn output_items_are_equivalent_to_string_interpolation() {
+        let result = run_ok(
+            "定义整数变量A等于7。\n\
+             输出“变量A的值为”、A、“。【换行】”。\n\
+             输出：“变量A的值为”、A、“。【换行】”。\n\
+             输出“变量A的值为《A》。【换行】”。\n",
+        );
+        assert_eq!(
+            result.output,
+            "变量A的值为7。\n变量A的值为7。\n变量A的值为7。\n"
+        );
+    }
+
+    #[test]
     fn reports_division_by_zero_without_panicking() {
         let diagnostics = run("运行错误.ranyu", "输出1除以0。\n").expect_err("除零应失败");
         assert_eq!(diagnostics.len(), 1);
@@ -900,7 +916,7 @@ mod tests {
             (
                 "string.ranyu",
                 include_str!("../examples/string.ranyu"),
-                "插值：然语；方括号：【内容】；书名号：《内容》；双引号：“内容”；单引号：‘内容’；制表：\t结束。\n",
+                "插值：然语；方括号：【内容】；书名号：《内容》；双引号：“内容”；单引号：‘内容’；制表：\t结束。\n批量输出：然语支持字符串与变量依次拼接。\n",
             ),
         ];
 
