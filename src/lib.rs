@@ -3,6 +3,7 @@
 //! 词法器、解析器、AST 和解释器将以 `docs/grammar.ebnf`
 //! 为事实来源。
 
+pub mod ast;
 pub mod diagnostic;
 pub mod lexer;
 
