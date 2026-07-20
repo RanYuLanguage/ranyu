@@ -693,25 +693,38 @@ impl<'tokens> Parser<'tokens> {
     fn parse_string_literal(&self, value: &str, span: Span) -> ParseResult<StringLiteral> {
         let mut parts = Vec::new();
         let mut offset = 0;
-        let mut text_start = 0;
+        let mut text = String::new();
 
-        while let Some(relative) = value[offset..].find('《') {
-            let interpolation_start = offset + relative;
-            if interpolation_start > text_start {
-                parts.push(StringPart::Text(
-                    value[text_start..interpolation_start].to_owned(),
-                ));
+        while offset < value.len() {
+            if let Some((sequence, decoded)) = lexer::decode_bracket_escape(&value[offset..]) {
+                text.push_str(decoded);
+                offset += sequence.len();
+                continue;
             }
+
+            let character = value[offset..]
+                .chars()
+                .next()
+                .expect("偏移始终位于字符串字符边界");
+            if character != '《' {
+                text.push(character);
+                offset += character.len_utf8();
+                continue;
+            }
+
+            if !text.is_empty() {
+                parts.push(StringPart::Text(std::mem::take(&mut text)));
+            }
+            let interpolation_start = offset;
             let inner_start = interpolation_start + '《'.len_utf8();
             let (identifier, after) = parse_interpolation_identifier(value, inner_start)
                 .ok_or_else(|| Diagnostic::error(self.file.clone(), "字符串插值格式无效", span))?;
             parts.push(StringPart::Interpolation(Spanned::new(identifier, span)));
             offset = after;
-            text_start = after;
         }
 
-        if text_start < value.len() {
-            parts.push(StringPart::Text(value[text_start..].to_owned()));
+        if !text.is_empty() {
+            parts.push(StringPart::Text(text));
         }
         Ok(StringLiteral { parts })
     }
@@ -1050,14 +1063,12 @@ fn parse_interpolation_identifier(value: &str, start: usize) -> Option<(Identifi
                 }
                 return Some((IdentifierKind::Quoted(decoded), offset + '》'.len_utf8()));
             }
-            if character == '\\' {
-                offset += character.len_utf8();
-                let escaped = value[offset..].chars().next()?;
-                if !matches!(escaped, '’' | '‘' | '\\') {
-                    return None;
-                }
-                decoded.push(escaped);
-                offset += escaped.len_utf8();
+            if character == '【' {
+                let (sequence, escaped) = lexer::decode_bracket_escape(&value[offset..])?;
+                decoded.push_str(escaped);
+                offset += sequence.len();
+            } else if character == '‘' {
+                return None;
             } else {
                 decoded.push(character);
                 offset += character.len_utf8();
@@ -1103,6 +1114,7 @@ mod tests {
             ("function.ranyu", include_str!("../examples/function.ranyu")),
             ("scope.ranyu", include_str!("../examples/scope.ranyu")),
             ("numbers.ranyu", include_str!("../examples/numbers.ranyu")),
+            ("string.ranyu", include_str!("../examples/string.ranyu")),
         ] {
             if let Err(diagnostics) = parse(file, source) {
                 panic!("{file} 解析失败：{diagnostics:#?}");
@@ -1206,7 +1218,7 @@ mod tests {
 
     #[test]
     fn splits_string_text_and_interpolated_identifiers() {
-        let program = parse_ok("输出“甲《结果》乙《‘如果’》”。\n");
+        let program = parse_ok("输出“甲《结果》乙《‘如【右单引号】果’》”。\n");
         let StatementKind::Output { value } =
             &anonymous_body(&program, 0).blocks[0].statements[0].kind
         else {
@@ -1223,8 +1235,25 @@ mod tests {
         assert!(matches!(
             &string.parts[3],
             StringPart::Interpolation(name)
-                if name.kind == IdentifierKind::Quoted("如果".to_owned())
+                if name.kind == IdentifierKind::Quoted("如’果".to_owned())
         ));
+    }
+
+    #[test]
+    fn decodes_chinese_string_escapes_without_creating_interpolations() {
+        let program = parse_ok("输出“甲【换行】【制表】【【】【】】【《】结果》【”】乙”。\n");
+        let StatementKind::Output { value } =
+            &anonymous_body(&program, 0).blocks[0].statements[0].kind
+        else {
+            panic!("应为输出语句");
+        };
+        let ExpressionKind::Literal(Literal::String(string)) = &value.kind else {
+            panic!("应为字符串字面量");
+        };
+        assert_eq!(
+            string.parts,
+            vec![StringPart::Text("甲\n\t【】《结果》”乙".to_owned())]
+        );
     }
 
     #[test]

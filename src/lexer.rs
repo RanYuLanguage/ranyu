@@ -245,6 +245,34 @@ pub fn lex(file: impl Into<String>, source: &str) -> Result<Vec<Token>, Vec<Diag
     Lexer::new(file.into(), source).scan()
 }
 
+const BRACKET_ESCAPES: [(&str, &str); 18] = [
+    ("【换行】", "\n"),
+    ("【制表】", "\t"),
+    ("【左方括号】", "【"),
+    ("【右方括号】", "】"),
+    ("【左书名号】", "《"),
+    ("【右书名号】", "》"),
+    ("【左双引号】", "“"),
+    ("【右双引号】", "”"),
+    ("【左单引号】", "‘"),
+    ("【右单引号】", "’"),
+    ("【【】", "【"),
+    ("【】】", "】"),
+    ("【《】", "《"),
+    ("【》】", "》"),
+    ("【“】", "“"),
+    ("【”】", "”"),
+    ("【‘】", "‘"),
+    ("【’】", "’"),
+];
+
+pub(crate) fn decode_bracket_escape(source: &str) -> Option<(&'static str, &'static str)> {
+    BRACKET_ESCAPES
+        .iter()
+        .find(|(sequence, _)| source.starts_with(sequence))
+        .copied()
+}
+
 struct Lexer<'source> {
     file: String,
     source: &'source str,
@@ -380,6 +408,16 @@ impl<'source> Lexer<'source> {
         let content_start = self.offset;
 
         while let Some(character) = self.peek() {
+            if character == '【' {
+                if let Some((sequence, _)) = decode_bracket_escape(&self.source[self.offset..]) {
+                    self.consume_text(sequence);
+                } else {
+                    self.error_at_offset(self.offset, "无效或未闭合的方括号转义");
+                    self.advance();
+                }
+                continue;
+            }
+
             match character {
                 '”' => {
                     let content = self.source[content_start..self.offset].to_owned();
@@ -424,25 +462,24 @@ impl<'source> Lexer<'source> {
                     }
                     return;
                 }
-                '\\' => {
+                '【' => {
                     let escape_start = self.position();
-                    self.advance();
-                    match self.peek() {
-                        Some('’' | '‘' | '\\') => {
-                            let escaped = self.advance().expect("刚刚已确认转义字符存在");
-                            value.push(escaped);
-                            has_content = true;
-                        }
-                        Some(_) => {
-                            self.advance();
-                            self.error_from(escape_start, "引用标识符仅支持“\\’”“\\‘”和“\\\\”转义");
-                            has_content = true;
-                        }
-                        None => {
-                            self.error_from(escape_start, "引用标识符的转义序列不完整");
-                            return;
-                        }
+                    if let Some((sequence, decoded)) =
+                        decode_bracket_escape(&self.source[self.offset..])
+                    {
+                        self.consume_text(sequence);
+                        value.push_str(decoded);
+                        has_content = true;
+                    } else {
+                        self.error_from(escape_start, "引用标识符含有无效或未闭合的方括号转义");
+                        self.advance();
                     }
+                }
+                '‘' => {
+                    let quote_start = self.position();
+                    self.advance();
+                    self.error_from(quote_start, "引用标识符中的左单引号必须使用方括号转义");
+                    has_content = true;
                 }
                 _ => {
                     let consumed = self.advance().expect("循环中已确认字符存在");
@@ -637,6 +674,11 @@ impl<'source> Lexer<'source> {
 fn validate_string_interpolations(content: &str) -> Option<(usize, String)> {
     let mut offset = 0usize;
     while offset < content.len() {
+        if let Some((sequence, _)) = decode_bracket_escape(&content[offset..]) {
+            offset += sequence.len();
+            continue;
+        }
+
         let character = content[offset..]
             .chars()
             .next()
@@ -667,22 +709,22 @@ fn validate_string_interpolations(content: &str) -> Option<(usize, String)> {
                         closed = true;
                         break;
                     }
-                    '\\' => {
-                        offset += current.len_utf8();
-                        let Some(escaped) = content[offset..].chars().next() else {
+                    '【' => {
+                        if let Some((sequence, _)) = decode_bracket_escape(&content[offset..]) {
+                            offset += sequence.len();
+                            has_content = true;
+                        } else {
                             return Some((
-                                interpolation_start,
-                                "字符串插值中的引用标识符转义不完整".to_owned(),
-                            ));
-                        };
-                        if !matches!(escaped, '’' | '‘' | '\\') {
-                            return Some((
-                                interpolation_start,
-                                "字符串插值中的引用标识符含有无效转义".to_owned(),
+                                offset,
+                                "字符串插值中的引用标识符含有无效或未闭合的方括号转义".to_owned(),
                             ));
                         }
-                        offset += escaped.len_utf8();
-                        has_content = true;
+                    }
+                    '‘' => {
+                        return Some((
+                            offset,
+                            "字符串插值的引用标识符中，左单引号必须使用方括号转义".to_owned(),
+                        ));
                     }
                     _ => {
                         offset += current.len_utf8();
@@ -857,11 +899,11 @@ mod tests {
     }
 
     #[test]
-    fn decodes_quoted_identifier_escapes_and_suppresses_its_line_end() {
+    fn decodes_bracket_escapes_in_quoted_identifier_and_suppresses_line_end() {
         assert_eq!(
-            kinds("‘甲\\’\n乙\\\\’"),
+            kinds("‘甲【右单引号】【左单引号】【左方括号】【右方括号】【换行】【制表】乙\\’"),
             vec![
-                TokenKind::QuotedIdentifier("甲’\n乙\\".to_owned()),
+                TokenKind::QuotedIdentifier("甲’‘【】\n\t乙\\".to_owned()),
                 TokenKind::EndOfFile,
             ]
         );
@@ -928,12 +970,49 @@ mod tests {
     }
 
     #[test]
-    fn reports_empty_quoted_identifier_and_invalid_escape() {
+    fn accepts_chinese_bracket_escapes_and_ignores_escaped_interpolation() {
+        assert_eq!(
+            kinds(
+                "“【左方括号】【右方括号】【换行】【制表】【左书名号】变量【右书名号】【左双引号】【右双引号】【左单引号】【右单引号】”"
+            ),
+            vec![
+                TokenKind::StringLiteral(
+                    "【左方括号】【右方括号】【换行】【制表】【左书名号】变量【右书名号】【左双引号】【右双引号】【左单引号】【右单引号】".to_owned()
+                ),
+                TokenKind::EndOfFile,
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_invalid_or_unclosed_string_escape() {
+        let unknown = lex("a", "“【回车】”").expect_err("未知转义应报错");
+        assert_eq!(unknown[0].span.start.column, 2);
+        assert!(unknown[0].message.contains("无效或未闭合"));
+
+        let unclosed = lex("a", "“【换行”").expect_err("未闭合转义应报错");
+        assert_eq!(unclosed[0].span.start.column, 2);
+        assert!(unclosed[0].message.contains("无效或未闭合"));
+    }
+
+    #[test]
+    fn reports_empty_quoted_identifier_and_invalid_bracket_escape() {
         let empty = lex("a", "‘’").expect_err("空引用标识符应报错");
         assert!(empty[0].message.contains("不能为空"));
 
-        let escape = lex("a", "‘\\n’").expect_err("未知转义应报错");
-        assert!(escape[0].message.contains("仅支持"));
+        let escape = lex("a", "‘【回车】’").expect_err("未知转义应报错");
+        assert!(escape[0].message.contains("方括号转义"));
+
+        let left_quote = lex("a", "‘甲‘乙’").expect_err("裸左单引号应报错");
+        assert!(left_quote[0].message.contains("方括号转义"));
+
+        assert_eq!(
+            kinds("‘甲\\n乙’"),
+            vec![
+                TokenKind::QuotedIdentifier("甲\\n乙".to_owned()),
+                TokenKind::EndOfFile,
+            ]
+        );
     }
 
     #[test]
@@ -953,6 +1032,7 @@ mod tests {
             ("function.ranyu", include_str!("../examples/function.ranyu")),
             ("scope.ranyu", include_str!("../examples/scope.ranyu")),
             ("numbers.ranyu", include_str!("../examples/numbers.ranyu")),
+            ("string.ranyu", include_str!("../examples/string.ranyu")),
         ] {
             if let Err(diagnostics) = lex(file, source) {
                 panic!("{file} 词法分析失败：{diagnostics:#?}");
