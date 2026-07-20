@@ -6,6 +6,7 @@
 pub mod ast;
 pub mod diagnostic;
 pub mod lexer;
+pub mod parser;
 
 /// 当前语言规范草案版本。
 pub const LANGUAGE_SPEC_VERSION: &str = "0.1";

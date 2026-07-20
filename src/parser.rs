@@ -1,0 +1,1381 @@
+//! 然语递归下降解析器。
+
+use crate::{
+    ast::{
+        AdjustOperator, BinaryOperator, Block, CallArgument, CallArgumentKind, Conditional,
+        ConditionalBranch, Expression, ExpressionKind, FunctionBody, FunctionCall,
+        FunctionSignature, Identifier, IdentifierKind, Literal, Parameter, ParameterKind, Program,
+        Spanned, Statement, StatementKind, StepOperator, StringLiteral, StringPart, TopLevel,
+        TopLevelKind, TypeNode, UnaryOperator, ValueType,
+    },
+    diagnostic::{Diagnostic, Position, Span},
+    lexer::{self, Keyword, Operator, Punctuation, Token, TokenKind},
+};
+
+/// 从 UTF-8 源码完成词法分析和语法分析。
+pub fn parse(file: impl Into<String>, source: &str) -> Result<Program, Vec<Diagnostic>> {
+    let file = file.into();
+    let tokens = lexer::lex(file.clone(), source)?;
+    parse_tokens(file, &tokens)
+}
+
+/// 从已有词法单元构造 AST。
+pub fn parse_tokens(file: impl Into<String>, tokens: &[Token]) -> Result<Program, Vec<Diagnostic>> {
+    let file = file.into();
+    if tokens.is_empty()
+        || !matches!(
+            tokens.last().map(|token| &token.kind),
+            Some(TokenKind::EndOfFile)
+        )
+    {
+        let position = tokens
+            .last()
+            .map_or(Position::new(0, 1, 1), |token| token.span.end);
+        return Err(vec![Diagnostic::error(
+            file,
+            "词法单元序列必须以文件结束标记结尾",
+            Span::new(position, position),
+        )]);
+    }
+    Parser::new(file, tokens).parse_program()
+}
+
+struct Parser<'tokens> {
+    file: String,
+    tokens: &'tokens [Token],
+    current: usize,
+    diagnostics: Vec<Diagnostic>,
+}
+
+struct ParsedBlock {
+    block: Block,
+    ends_with_control: bool,
+}
+
+impl<'tokens> Parser<'tokens> {
+    fn new(file: String, tokens: &'tokens [Token]) -> Self {
+        Self {
+            file,
+            tokens,
+            current: 0,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn parse_program(mut self) -> Result<Program, Vec<Diagnostic>> {
+        let start = self.current_span().start;
+        let mut items = Vec::new();
+
+        while !self.at_end() {
+            if self.consume_line_end() {
+                continue;
+            }
+
+            let result = if self.at_keyword(Keyword::DefineFunction) {
+                self.parse_function_declaration_or_definition()
+            } else if self.at_keyword(Keyword::ImplementFunction) {
+                self.parse_function_implementation()
+            } else {
+                self.parse_anonymous_function()
+            };
+
+            match result {
+                Ok(item) => items.push(item),
+                Err(diagnostic) => {
+                    self.diagnostics.push(diagnostic);
+                    self.synchronize_line();
+                }
+            }
+        }
+
+        let end = self.current_span().end;
+        let program = Program::new(items, Span::new(start, end));
+        if self.diagnostics.is_empty() {
+            Ok(program)
+        } else {
+            Err(self.diagnostics)
+        }
+    }
+
+    fn parse_function_declaration_or_definition(&mut self) -> ParseResult<TopLevel> {
+        let start = self.current_span().start;
+        let signature = self.parse_function_signature()?;
+        self.expect_punctuation(Punctuation::FullStop, "函数头后必须使用中文句号“。”")?;
+
+        if self.at_line_end() || self.at_end() {
+            self.consume_line_end();
+            let span = Span::new(start, self.previous_end());
+            return Ok(Spanned::new(
+                TopLevelKind::FunctionDeclaration(signature),
+                span,
+            ));
+        }
+
+        let body = self.parse_function_body_after_header()?;
+        let span = Span::new(start, body.span.end);
+        Ok(Spanned::new(
+            TopLevelKind::FunctionDefinition { signature, body },
+            span,
+        ))
+    }
+
+    fn parse_function_signature(&mut self) -> ParseResult<FunctionSignature> {
+        let start = self
+            .expect_keyword(Keyword::DefineFunction, "函数声明必须以“定义函数”开始")?
+            .span
+            .start;
+        let name = self.parse_identifier("“定义函数”后需要函数名")?;
+        let mut parameters = Vec::new();
+        let mut return_type = None;
+
+        if self.consume_punctuation(Punctuation::Comma) {
+            if self.consume_keyword(Keyword::ArgumentsAre) {
+                parameters.push(self.parse_parameter()?);
+                while self.consume_punctuation(Punctuation::ArgumentSeparator) {
+                    parameters.push(self.parse_parameter()?);
+                }
+                if self.consume_punctuation(Punctuation::Comma) {
+                    self.expect_keyword(Keyword::Return, "函数参数后只允许“返回……类型”子句")?;
+                    return_type = Some(self.parse_return_type()?);
+                }
+            } else if self.consume_keyword(Keyword::Return) {
+                return_type = Some(self.parse_return_type()?);
+            } else {
+                return Err(self.error_current("函数头逗号后需要“参数为”或“返回”"));
+            }
+        }
+
+        Ok(FunctionSignature {
+            name,
+            parameters,
+            return_type,
+            span: Span::new(start, self.previous_end()),
+        })
+    }
+
+    fn parse_parameter(&mut self) -> ParseResult<Parameter> {
+        let value_type = self.parse_type("形参需要类型")?;
+        let start = value_type.span.start;
+        let name = self.parse_identifier("形参类型后需要名称")?;
+        let span = Span::new(start, name.span.end);
+        Ok(Spanned::new(ParameterKind { value_type, name }, span))
+    }
+
+    fn parse_return_type(&mut self) -> ParseResult<TypeNode> {
+        let value_type = self.parse_type("“返回”后需要返回类型")?;
+        self.expect_keyword(Keyword::Type, "返回类型后需要“类型”")?;
+        Ok(value_type)
+    }
+
+    fn parse_function_body_after_header(&mut self) -> ParseResult<FunctionBody> {
+        if self.consume_continuation() {
+            self.expect_line_end("续行标记后必须立即换行")?;
+            if self.at_end() {
+                return Err(self.error_current("续行标记后需要函数体"));
+            }
+        }
+        self.parse_body("函数体")
+    }
+
+    fn parse_function_implementation(&mut self) -> ParseResult<TopLevel> {
+        let start = self
+            .expect_keyword(Keyword::ImplementFunction, "函数实现必须以“实现函数”开始")?
+            .span
+            .start;
+        let name = self.parse_identifier("“实现函数”后需要函数名")?;
+        self.expect_punctuation(Punctuation::FullStop, "函数实现头后必须使用中文句号“。”")?;
+        let body = self.parse_function_body_after_header()?;
+        let span = Span::new(start, body.span.end);
+        Ok(Spanned::new(
+            TopLevelKind::FunctionImplementation { name, body },
+            span,
+        ))
+    }
+
+    fn parse_anonymous_function(&mut self) -> ParseResult<TopLevel> {
+        let start = self.current_span().start;
+        let body = self.parse_body("匿名函数")?;
+        let span = Span::new(start, body.span.end);
+        Ok(Spanned::new(TopLevelKind::AnonymousFunction(body), span))
+    }
+
+    /// 解析一个或多个由续行标记连接的物理行。
+    fn parse_body(&mut self, description: &str) -> ParseResult<FunctionBody> {
+        let start = self.current_span().start;
+        let mut blocks = Vec::new();
+
+        loop {
+            if self.at_line_end() || self.at_end() {
+                return Err(self.error_current(format!("{description}不能为空")));
+            }
+
+            let parsed = self.parse_code_block(true)?;
+            blocks.push(parsed.block);
+            self.expect_punctuation(Punctuation::FullStop, "代码块末尾必须使用中文句号“。”")?;
+
+            if self.consume_continuation() {
+                self.expect_line_end("续行标记后必须立即换行")?;
+                if self.at_end() {
+                    return Err(self.error_current("续行标记后需要后续代码"));
+                }
+                continue;
+            }
+
+            if self.consume_line_end() || self.at_end() {
+                break;
+            }
+
+            // 同一物理行中的下一个句号代码块。
+        }
+
+        Ok(FunctionBody {
+            blocks,
+            span: Span::new(start, self.previous_end()),
+        })
+    }
+
+    /// 解析代码块内容。`period_is_boundary` 表示句号应留给调用方。
+    fn parse_code_block(&mut self, period_is_boundary: bool) -> ParseResult<ParsedBlock> {
+        let start = self.current_span().start;
+        let mut statements = Vec::new();
+        let mut ends_with_control;
+
+        loop {
+            let statement = self.parse_statement()?;
+            ends_with_control = statement_is_control(&statement.kind);
+            statements.push(statement);
+
+            if self.is_branch_separator_ahead() {
+                break;
+            }
+            if (period_is_boundary && self.at_punctuation(Punctuation::FullStop))
+                || self.at_line_end()
+                || self.at_continuation()
+                || self.at_end()
+            {
+                break;
+            }
+
+            if self.at_punctuation(Punctuation::Comma) {
+                if ends_with_control {
+                    break;
+                }
+                self.advance();
+                if self.is_block_end() {
+                    return Err(self.error_current("中文逗号“，”后需要语句"));
+                }
+                continue;
+            }
+
+            if self.at_punctuation(Punctuation::Semicolon) {
+                if !ends_with_control {
+                    break;
+                }
+                if self.next_is_block_end() {
+                    self.advance();
+                    break;
+                }
+                self.advance();
+                continue;
+            }
+
+            break;
+        }
+
+        let end = statements
+            .last()
+            .map_or(start, |statement| statement.span.end);
+        Ok(ParsedBlock {
+            block: Block {
+                statements,
+                span: Span::new(start, end),
+            },
+            ends_with_control,
+        })
+    }
+
+    fn parse_statement(&mut self) -> ParseResult<Statement> {
+        let start = self.current_span().start;
+        let kind = if self.at_keyword(Keyword::Define) {
+            self.parse_variable_declaration()?
+        } else if self.at_keyword(Keyword::ExternalVariable) {
+            self.advance();
+            StatementKind::ExternalVariableDeclaration {
+                name: self.parse_identifier("“外界变量”后需要变量名")?,
+            }
+        } else if self.at_keyword(Keyword::DeleteVariable) {
+            self.advance();
+            StatementKind::DeleteVariable {
+                name: self.parse_identifier("“删除变量”后需要变量名")?,
+            }
+        } else if self.at_keyword(Keyword::DeleteFunction) {
+            self.advance();
+            StatementKind::DeleteFunction {
+                name: self.parse_identifier("“删除函数”后需要函数名")?,
+            }
+        } else if self.at_keyword(Keyword::Assign) {
+            self.parse_assignment()?
+        } else if self.at_keyword(Keyword::Output) {
+            self.advance();
+            StatementKind::Output {
+                value: self.parse_expression()?,
+            }
+        } else if self.at_keyword(Keyword::Break) {
+            self.advance();
+            StatementKind::Break
+        } else if self.at_keyword(Keyword::Continue) {
+            self.advance();
+            StatementKind::Continue
+        } else if self.at_keyword(Keyword::Return) {
+            self.advance();
+            StatementKind::Return {
+                value: self.parse_expression()?,
+            }
+        } else if self.at_keyword(Keyword::EndProgram) {
+            self.parse_end_program()?
+        } else if self.at_keyword(Keyword::CallFunction) {
+            StatementKind::FunctionCall(self.parse_function_call()?)
+        } else if self.at_condition_leader() {
+            self.parse_condition_or_loop()?
+        } else if self.at_keyword(Keyword::InfiniteLoop) {
+            self.parse_infinite_loop()?
+        } else if self.at_identifier() && self.next_is_mutation_keyword() {
+            self.parse_mutation()?
+        } else {
+            StatementKind::Expression(self.parse_expression()?)
+        };
+
+        Ok(Spanned::new(kind, Span::new(start, self.previous_end())))
+    }
+
+    fn parse_variable_declaration(&mut self) -> ParseResult<StatementKind> {
+        self.expect_keyword(Keyword::Define, "变量声明必须以“定义”开始")?;
+        let value_type = self.parse_type("“定义”后需要变量类型")?;
+        self.expect_keyword(Keyword::Variable, "变量类型后需要“变量”")?;
+        let name = self.parse_identifier("“变量”后需要变量名")?;
+        let initializer = if self.consume_keyword(Keyword::Equal) {
+            Some(self.parse_expression()?)
+        } else {
+            None
+        };
+        Ok(StatementKind::VariableDeclaration {
+            value_type,
+            name,
+            initializer,
+        })
+    }
+
+    fn parse_assignment(&mut self) -> ParseResult<StatementKind> {
+        self.expect_keyword(Keyword::Assign, "赋值语句必须以“令”开始")?;
+        let target = self.parse_identifier("“令”后需要变量名")?;
+        self.expect_keyword(Keyword::Equal, "赋值目标后需要“等于”")?;
+        let value = self.parse_expression()?;
+        Ok(StatementKind::Assignment { target, value })
+    }
+
+    fn parse_end_program(&mut self) -> ParseResult<StatementKind> {
+        self.expect_keyword(Keyword::EndProgram, "结束程序语句格式错误")?;
+        let exit_code =
+            if self.at_punctuation(Punctuation::Comma) && self.next_is_keyword(Keyword::Return) {
+                self.advance();
+                self.advance();
+                Some(self.parse_expression()?)
+            } else {
+                None
+            };
+        Ok(StatementKind::EndProgram { exit_code })
+    }
+
+    fn parse_function_call(&mut self) -> ParseResult<FunctionCall> {
+        self.expect_keyword(Keyword::CallFunction, "函数调用必须以“调用函数”开始")?;
+        let callee = self.parse_identifier("“调用函数”后需要函数名")?;
+        let mut arguments = Vec::new();
+        let mut destination = None;
+
+        if self.at_punctuation(Punctuation::Comma) && self.next_is_keyword(Keyword::ArgumentsAre) {
+            self.advance();
+            self.advance();
+            arguments.push(self.parse_call_argument()?);
+            while self.consume_punctuation(Punctuation::ArgumentSeparator) {
+                arguments.push(self.parse_call_argument()?);
+            }
+        }
+
+        if self.at_punctuation(Punctuation::Comma) && self.next_is_keyword(Keyword::AssignTo) {
+            self.advance();
+            self.advance();
+            destination = Some(self.parse_identifier("“赋值给”后需要变量名")?);
+        }
+
+        Ok(FunctionCall {
+            callee,
+            arguments,
+            destination,
+        })
+    }
+
+    fn parse_call_argument(&mut self) -> ParseResult<CallArgument> {
+        let start = self.current_span().start;
+        let kind = if self.consume_keyword(Keyword::Function) {
+            CallArgumentKind::FunctionReference(
+                self.parse_identifier("“函数”后需要被引用的函数名")?,
+            )
+        } else if self.at_literal() {
+            CallArgumentKind::Literal(self.parse_literal()?)
+        } else if self.at_identifier() {
+            CallArgumentKind::Variable(self.parse_identifier("实参需要变量名")?)
+        } else {
+            return Err(self.error_current("实参只允许字面量、变量或函数引用"));
+        };
+        Ok(Spanned::new(kind, Span::new(start, self.previous_end())))
+    }
+
+    fn parse_mutation(&mut self) -> ParseResult<StatementKind> {
+        let target = self.parse_identifier("自增减语句需要变量名")?;
+        if self.consume_keyword(Keyword::Increment) {
+            Ok(StatementKind::Step {
+                target,
+                operator: StepOperator::Increment,
+            })
+        } else if self.consume_keyword(Keyword::Decrement) {
+            Ok(StatementKind::Step {
+                target,
+                operator: StepOperator::Decrement,
+            })
+        } else if self.consume_keyword(Keyword::Increase) {
+            Ok(StatementKind::Adjust {
+                target,
+                operator: AdjustOperator::Increase,
+                value: self.parse_expression()?,
+            })
+        } else if self.consume_keyword(Keyword::Decrease) {
+            Ok(StatementKind::Adjust {
+                target,
+                operator: AdjustOperator::Decrease,
+                value: self.parse_expression()?,
+            })
+        } else {
+            Err(self.error_current("变量名后需要自增、自减、增加或减少"))
+        }
+    }
+
+    fn parse_condition_or_loop(&mut self) -> ParseResult<StatementKind> {
+        self.advance();
+        let condition = self.parse_expression()?;
+        if self.consume_keyword(Keyword::WhileMarker) {
+            self.expect_punctuation(Punctuation::Comma, "循环条件的“时”后需要中文逗号“，”")?;
+            self.expect_keyword(Keyword::Loop, "循环条件后需要“循环”")?;
+            self.expect_punctuation(Punctuation::Colon, "“循环”后需要中文冒号“：”")?;
+            let body = self.parse_code_block(true)?.block;
+            return Ok(StatementKind::While { condition, body });
+        }
+
+        self.expect_punctuation(Punctuation::Comma, "条件表达式后需要中文逗号“，”")?;
+        self.expect_keyword(Keyword::Then, "条件表达式后需要“则”")?;
+        let first_start = condition.span.start;
+        let first_body = self.parse_code_block(true)?;
+        let mut branches = vec![ConditionalBranch {
+            condition,
+            span: Span::new(first_start, first_body.block.span.end),
+            body: first_body.block,
+        }];
+        let mut previous_ends_with_control = first_body.ends_with_control;
+        let mut else_branch = None;
+
+        while self.is_branch_separator_ahead()
+            && separator_matches(self.current_punctuation(), previous_ends_with_control)
+        {
+            self.advance();
+
+            if self.consume_keyword(Keyword::Else) {
+                self.expect_punctuation(Punctuation::Comma, "“否则”后需要中文逗号“，”")?;
+                else_branch = Some(self.parse_code_block(true)?.block);
+                break;
+            }
+
+            let branch_start = self.current_span().start;
+            if !self.at_else_if_leader() {
+                return Err(self.error_current("分支分隔符后需要“再如果”“再若”“再当”或“否则”"));
+            }
+            self.advance();
+            let branch_condition = self.parse_expression()?;
+            self.expect_punctuation(Punctuation::Comma, "后续条件表达式后需要中文逗号“，”")?;
+            self.expect_keyword(Keyword::Then, "后续条件表达式后需要“则”")?;
+            let body = self.parse_code_block(true)?;
+            previous_ends_with_control = body.ends_with_control;
+            branches.push(ConditionalBranch {
+                condition: branch_condition,
+                span: Span::new(branch_start, body.block.span.end),
+                body: body.block,
+            });
+        }
+
+        Ok(StatementKind::Conditional(Conditional {
+            branches,
+            else_branch,
+        }))
+    }
+
+    fn parse_infinite_loop(&mut self) -> ParseResult<StatementKind> {
+        self.expect_keyword(Keyword::InfiniteLoop, "无限循环语句格式错误")?;
+        self.expect_punctuation(Punctuation::Colon, "“无限循环”后需要中文冒号“：”")?;
+        let body = self.parse_code_block(true)?.block;
+        Ok(StatementKind::InfiniteLoop { body })
+    }
+
+    fn parse_expression(&mut self) -> ParseResult<Expression> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> ParseResult<Expression> {
+        let mut expression = self.parse_and()?;
+        while self.consume_keyword(Keyword::Or) {
+            let right = self.parse_and()?;
+            expression = binary(expression, BinaryOperator::Or, right);
+        }
+        Ok(expression)
+    }
+
+    fn parse_and(&mut self) -> ParseResult<Expression> {
+        let mut expression = self.parse_not()?;
+        while self.consume_keyword(Keyword::And) {
+            let right = self.parse_not()?;
+            expression = binary(expression, BinaryOperator::And, right);
+        }
+        Ok(expression)
+    }
+
+    fn parse_not(&mut self) -> ParseResult<Expression> {
+        if self.consume_keyword(Keyword::Not) {
+            let start = self.previous_span().start;
+            let operand = self.parse_comparison()?;
+            let span = Span::new(start, operand.span.end);
+            Ok(Spanned::new(
+                ExpressionKind::Unary {
+                    operator: UnaryOperator::Not,
+                    operand: Box::new(operand),
+                },
+                span,
+            ))
+        } else {
+            self.parse_comparison()
+        }
+    }
+
+    fn parse_comparison(&mut self) -> ParseResult<Expression> {
+        let left = self.parse_additive()?;
+        let Some(operator) = self.consume_comparison_operator() else {
+            return Ok(left);
+        };
+        let right = self.parse_additive()?;
+        Ok(binary(left, operator, right))
+    }
+
+    fn parse_additive(&mut self) -> ParseResult<Expression> {
+        let mut expression = self.parse_multiplicative()?;
+        loop {
+            let operator =
+                if self.consume_keyword(Keyword::Add) || self.consume_operator(Operator::Add) {
+                    Some(BinaryOperator::Add)
+                } else if self.consume_keyword(Keyword::Subtract)
+                    || self.consume_operator(Operator::Subtract)
+                {
+                    Some(BinaryOperator::Subtract)
+                } else {
+                    None
+                };
+            let Some(operator) = operator else {
+                break;
+            };
+            let right = self.parse_multiplicative()?;
+            expression = binary(expression, operator, right);
+        }
+        Ok(expression)
+    }
+
+    fn parse_multiplicative(&mut self) -> ParseResult<Expression> {
+        let mut expression = self.parse_unary()?;
+        loop {
+            let operator = if self.consume_keyword(Keyword::Multiply)
+                || self.consume_operator(Operator::Multiply)
+            {
+                Some(BinaryOperator::Multiply)
+            } else if self.consume_keyword(Keyword::Divide)
+                || self.consume_operator(Operator::Divide)
+            {
+                Some(BinaryOperator::Divide)
+            } else if self.consume_keyword(Keyword::Remainder)
+                || self.consume_operator(Operator::Remainder)
+            {
+                Some(BinaryOperator::Remainder)
+            } else {
+                None
+            };
+            let Some(operator) = operator else {
+                break;
+            };
+            let right = self.parse_unary()?;
+            expression = binary(expression, operator, right);
+        }
+        Ok(expression)
+    }
+
+    fn parse_unary(&mut self) -> ParseResult<Expression> {
+        let operator = if self.consume_keyword(Keyword::Add) || self.consume_operator(Operator::Add)
+        {
+            Some(UnaryOperator::Positive)
+        } else if self.consume_keyword(Keyword::Subtract)
+            || self.consume_operator(Operator::Subtract)
+        {
+            Some(UnaryOperator::Negative)
+        } else {
+            None
+        };
+
+        let Some(operator) = operator else {
+            return self.parse_primary();
+        };
+        let start = self.previous_span().start;
+        let operand = self.parse_primary()?;
+        let span = Span::new(start, operand.span.end);
+        Ok(Spanned::new(
+            ExpressionKind::Unary {
+                operator,
+                operand: Box::new(operand),
+            },
+            span,
+        ))
+    }
+
+    fn parse_primary(&mut self) -> ParseResult<Expression> {
+        let start = self.current_span().start;
+        if self.at_literal() {
+            let literal = self.parse_literal()?;
+            return Ok(Spanned::new(
+                ExpressionKind::Literal(literal),
+                Span::new(start, self.previous_end()),
+            ));
+        }
+        if self.at_identifier() {
+            let identifier = self.parse_identifier("表达式需要标识符")?;
+            let span = identifier.span;
+            return Ok(Spanned::new(ExpressionKind::Identifier(identifier), span));
+        }
+        if self.consume_punctuation(Punctuation::LeftParen) {
+            let expression = self.parse_expression()?;
+            self.expect_punctuation(Punctuation::RightParen, "表达式缺少右括号")?;
+            return Ok(Spanned::new(
+                expression.kind,
+                Span::new(start, self.previous_end()),
+            ));
+        }
+        Err(self.error_current("需要字面量、标识符或括号表达式"))
+    }
+
+    fn parse_literal(&mut self) -> ParseResult<Literal> {
+        let token = self.advance().clone();
+        match token.kind {
+            TokenKind::Integer(value) => Ok(Literal::Integer(value)),
+            TokenKind::Float(value) => Ok(Literal::Float(value)),
+            TokenKind::StringLiteral(value) => Ok(Literal::String(
+                self.parse_string_literal(&value, token.span)?,
+            )),
+            TokenKind::Keyword(Keyword::True) => Ok(Literal::Boolean(true)),
+            TokenKind::Keyword(Keyword::False) => Ok(Literal::Boolean(false)),
+            _ => Err(Diagnostic::error(
+                self.file.clone(),
+                "需要字面量",
+                token.span,
+            )),
+        }
+    }
+
+    fn parse_string_literal(&self, value: &str, span: Span) -> ParseResult<StringLiteral> {
+        let mut parts = Vec::new();
+        let mut offset = 0;
+        let mut text_start = 0;
+
+        while let Some(relative) = value[offset..].find('《') {
+            let interpolation_start = offset + relative;
+            if interpolation_start > text_start {
+                parts.push(StringPart::Text(
+                    value[text_start..interpolation_start].to_owned(),
+                ));
+            }
+            let inner_start = interpolation_start + '《'.len_utf8();
+            let (identifier, after) = parse_interpolation_identifier(value, inner_start)
+                .ok_or_else(|| Diagnostic::error(self.file.clone(), "字符串插值格式无效", span))?;
+            parts.push(StringPart::Interpolation(Spanned::new(identifier, span)));
+            offset = after;
+            text_start = after;
+        }
+
+        if text_start < value.len() {
+            parts.push(StringPart::Text(value[text_start..].to_owned()));
+        }
+        Ok(StringLiteral { parts })
+    }
+
+    fn consume_comparison_operator(&mut self) -> Option<BinaryOperator> {
+        let operator = match &self.current_token().kind {
+            TokenKind::Keyword(Keyword::Equal) | TokenKind::Operator(Operator::Equal) => {
+                BinaryOperator::Equal
+            }
+            TokenKind::Keyword(Keyword::NotEqual) | TokenKind::Operator(Operator::NotEqual) => {
+                BinaryOperator::NotEqual
+            }
+            TokenKind::Keyword(Keyword::Greater) | TokenKind::Operator(Operator::Greater) => {
+                BinaryOperator::Greater
+            }
+            TokenKind::Keyword(Keyword::Less) | TokenKind::Operator(Operator::Less) => {
+                BinaryOperator::Less
+            }
+            TokenKind::Keyword(Keyword::GreaterEqual)
+            | TokenKind::Operator(Operator::GreaterEqual) => BinaryOperator::GreaterEqual,
+            TokenKind::Keyword(Keyword::LessEqual) | TokenKind::Operator(Operator::LessEqual) => {
+                BinaryOperator::LessEqual
+            }
+            _ => return None,
+        };
+        self.advance();
+        Some(operator)
+    }
+
+    fn parse_identifier(&mut self, message: &str) -> ParseResult<Identifier> {
+        let token = self
+            .advance_if_identifier()
+            .ok_or_else(|| self.error_current(message))?;
+        let kind = match &token.kind {
+            TokenKind::Identifier(name) => IdentifierKind::Plain(name.clone()),
+            TokenKind::QuotedIdentifier(name) => IdentifierKind::Quoted(name.clone()),
+            _ => return Err(self.error_current(message)),
+        };
+        Ok(Spanned::new(kind, token.span))
+    }
+
+    fn parse_type(&mut self, message: &str) -> ParseResult<TypeNode> {
+        let token = self.current_token().clone();
+        let kind = match token.kind {
+            TokenKind::Keyword(Keyword::IntegerType) => ValueType::Integer,
+            TokenKind::Keyword(Keyword::FloatType) => ValueType::Float,
+            TokenKind::Keyword(Keyword::StringType) => ValueType::String,
+            TokenKind::Keyword(Keyword::BooleanType) => ValueType::Boolean,
+            _ => return Err(self.error_current(message)),
+        };
+        self.advance();
+        Ok(Spanned::new(kind, token.span))
+    }
+
+    fn synchronize_line(&mut self) {
+        while !self.at_end() && !self.at_line_end() {
+            self.advance();
+        }
+        self.consume_line_end();
+    }
+
+    fn is_branch_separator_ahead(&self) -> bool {
+        matches!(
+            self.current_punctuation(),
+            Some(Punctuation::Comma | Punctuation::Semicolon)
+        ) && (self.next_is_else_if_leader() || self.next_is_keyword(Keyword::Else))
+    }
+
+    fn at_else_if_leader(&self) -> bool {
+        matches!(
+            self.current_token().kind,
+            TokenKind::Keyword(Keyword::ElseIf | Keyword::ElseIfShort | Keyword::ElseWhen)
+        )
+    }
+
+    fn next_is_else_if_leader(&self) -> bool {
+        matches!(
+            self.next_token().kind,
+            TokenKind::Keyword(Keyword::ElseIf | Keyword::ElseIfShort | Keyword::ElseWhen)
+        )
+    }
+
+    fn at_condition_leader(&self) -> bool {
+        matches!(
+            self.current_token().kind,
+            TokenKind::Keyword(Keyword::If | Keyword::IfShort | Keyword::When)
+        )
+    }
+
+    fn next_is_mutation_keyword(&self) -> bool {
+        matches!(
+            self.next_token().kind,
+            TokenKind::Keyword(
+                Keyword::Increment | Keyword::Decrement | Keyword::Increase | Keyword::Decrease
+            )
+        )
+    }
+
+    fn at_literal(&self) -> bool {
+        matches!(
+            self.current_token().kind,
+            TokenKind::Integer(_)
+                | TokenKind::Float(_)
+                | TokenKind::StringLiteral(_)
+                | TokenKind::Keyword(Keyword::True | Keyword::False)
+        )
+    }
+
+    fn at_identifier(&self) -> bool {
+        matches!(
+            self.current_token().kind,
+            TokenKind::Identifier(_) | TokenKind::QuotedIdentifier(_)
+        )
+    }
+
+    fn advance_if_identifier(&mut self) -> Option<&'tokens Token> {
+        if self.at_identifier() {
+            Some(self.advance())
+        } else {
+            None
+        }
+    }
+
+    fn is_block_end(&self) -> bool {
+        self.at_punctuation(Punctuation::FullStop)
+            || self.at_line_end()
+            || self.at_continuation()
+            || self.at_end()
+    }
+
+    fn next_is_block_end(&self) -> bool {
+        matches!(
+            self.next_token().kind,
+            TokenKind::Punctuation(Punctuation::FullStop)
+                | TokenKind::LineEnd
+                | TokenKind::Continuation
+                | TokenKind::EndOfFile
+        )
+    }
+
+    fn current_punctuation(&self) -> Option<Punctuation> {
+        match self.current_token().kind {
+            TokenKind::Punctuation(punctuation) => Some(punctuation),
+            _ => None,
+        }
+    }
+
+    fn at_punctuation(&self, punctuation: Punctuation) -> bool {
+        matches!(
+            self.current_token().kind,
+            TokenKind::Punctuation(current) if current == punctuation
+        )
+    }
+
+    fn consume_punctuation(&mut self, punctuation: Punctuation) -> bool {
+        if self.at_punctuation(punctuation) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_punctuation(
+        &mut self,
+        punctuation: Punctuation,
+        message: &str,
+    ) -> ParseResult<&'tokens Token> {
+        if self.at_punctuation(punctuation) {
+            Ok(self.advance())
+        } else {
+            Err(self.error_current(message))
+        }
+    }
+
+    fn at_keyword(&self, keyword: Keyword) -> bool {
+        matches!(
+            self.current_token().kind,
+            TokenKind::Keyword(current) if current == keyword
+        )
+    }
+
+    fn next_is_keyword(&self, keyword: Keyword) -> bool {
+        matches!(
+            self.next_token().kind,
+            TokenKind::Keyword(current) if current == keyword
+        )
+    }
+
+    fn consume_keyword(&mut self, keyword: Keyword) -> bool {
+        if self.at_keyword(keyword) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_keyword(&mut self, keyword: Keyword, message: &str) -> ParseResult<&'tokens Token> {
+        if self.at_keyword(keyword) {
+            Ok(self.advance())
+        } else {
+            Err(self.error_current(message))
+        }
+    }
+
+    fn consume_operator(&mut self, operator: Operator) -> bool {
+        if matches!(
+            self.current_token().kind,
+            TokenKind::Operator(current) if current == operator
+        ) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn at_continuation(&self) -> bool {
+        matches!(self.current_token().kind, TokenKind::Continuation)
+    }
+
+    fn consume_continuation(&mut self) -> bool {
+        if self.at_continuation() {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn at_line_end(&self) -> bool {
+        matches!(self.current_token().kind, TokenKind::LineEnd)
+    }
+
+    fn consume_line_end(&mut self) -> bool {
+        if self.at_line_end() {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_line_end(&mut self, message: &str) -> ParseResult<&'tokens Token> {
+        if self.at_line_end() {
+            Ok(self.advance())
+        } else {
+            Err(self.error_current(message))
+        }
+    }
+
+    fn at_end(&self) -> bool {
+        matches!(self.current_token().kind, TokenKind::EndOfFile)
+    }
+
+    fn current_token(&self) -> &'tokens Token {
+        &self.tokens[self.current.min(self.tokens.len() - 1)]
+    }
+
+    fn next_token(&self) -> &'tokens Token {
+        &self.tokens[(self.current + 1).min(self.tokens.len() - 1)]
+    }
+
+    fn advance(&mut self) -> &'tokens Token {
+        let index = self.current.min(self.tokens.len() - 1);
+        if !matches!(self.tokens[index].kind, TokenKind::EndOfFile) {
+            self.current += 1;
+        }
+        &self.tokens[index]
+    }
+
+    fn current_span(&self) -> Span {
+        self.current_token().span
+    }
+
+    fn previous_span(&self) -> Span {
+        if self.current == 0 {
+            self.current_span()
+        } else {
+            self.tokens[self.current - 1].span
+        }
+    }
+
+    fn previous_end(&self) -> Position {
+        self.previous_span().end
+    }
+
+    fn error_current(&self, message: impl Into<String>) -> Diagnostic {
+        Diagnostic::error(self.file.clone(), message, self.current_span())
+    }
+}
+
+type ParseResult<T> = Result<T, Diagnostic>;
+
+fn statement_is_control(statement: &StatementKind) -> bool {
+    matches!(
+        statement,
+        StatementKind::Conditional(_)
+            | StatementKind::While { .. }
+            | StatementKind::InfiniteLoop { .. }
+    )
+}
+
+fn separator_matches(separator: Option<Punctuation>, previous_is_control: bool) -> bool {
+    matches!(
+        (separator, previous_is_control),
+        (Some(Punctuation::Comma), false) | (Some(Punctuation::Semicolon), true)
+    )
+}
+
+fn binary(left: Expression, operator: BinaryOperator, right: Expression) -> Expression {
+    let span = Span::new(left.span.start, right.span.end);
+    Spanned::new(
+        ExpressionKind::Binary {
+            left: Box::new(left),
+            operator,
+            right: Box::new(right),
+        },
+        span,
+    )
+}
+
+fn parse_interpolation_identifier(value: &str, start: usize) -> Option<(IdentifierKind, usize)> {
+    let remaining = value.get(start..)?;
+    if remaining.starts_with('‘') {
+        let mut offset = start + '‘'.len_utf8();
+        let mut decoded = String::new();
+        while offset < value.len() {
+            let character = value[offset..].chars().next()?;
+            if character == '’' {
+                offset += character.len_utf8();
+                if decoded.is_empty() || !value[offset..].starts_with('》') {
+                    return None;
+                }
+                return Some((IdentifierKind::Quoted(decoded), offset + '》'.len_utf8()));
+            }
+            if character == '\\' {
+                offset += character.len_utf8();
+                let escaped = value[offset..].chars().next()?;
+                if !matches!(escaped, '’' | '‘' | '\\') {
+                    return None;
+                }
+                decoded.push(escaped);
+                offset += escaped.len_utf8();
+            } else {
+                decoded.push(character);
+                offset += character.len_utf8();
+            }
+        }
+        None
+    } else {
+        let relative_end = remaining.find('》')?;
+        let end = start + relative_end;
+        if end == start {
+            return None;
+        }
+        Some((
+            IdentifierKind::Plain(value[start..end].to_owned()),
+            end + '》'.len_utf8(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_ok(source: &str) -> Program {
+        parse("测试.ranyu", source).unwrap_or_else(|diagnostics| {
+            panic!("源码应通过解析：{diagnostics:#?}");
+        })
+    }
+
+    fn anonymous_body(program: &Program, index: usize) -> &FunctionBody {
+        match &program.items[index].kind {
+            TopLevelKind::AnonymousFunction(body) => body,
+            other => panic!("应为匿名函数，实际为 {other:#?}"),
+        }
+    }
+
+    #[test]
+    fn parses_all_repository_examples() {
+        for (file, source) in [
+            ("hello.ranyu", include_str!("../examples/hello.ranyu")),
+            ("if.ranyu", include_str!("../examples/if.ranyu")),
+            ("repeat.ranyu", include_str!("../examples/repeat.ranyu")),
+            ("function.ranyu", include_str!("../examples/function.ranyu")),
+            ("scope.ranyu", include_str!("../examples/scope.ranyu")),
+        ] {
+            if let Err(diagnostics) = parse(file, source) {
+                panic!("{file} 解析失败：{diagnostics:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn groups_period_blocks_and_continued_lines_into_one_anonymous_function() {
+        let program = parse_ok("定义整数变量A。令A等于1。【续】\n输出A。\n输出2。\n");
+        assert_eq!(program.items.len(), 2);
+
+        let continued = anonymous_body(&program, 0);
+        assert_eq!(continued.blocks.len(), 3);
+        assert!(matches!(
+            continued.blocks[0].statements[0].kind,
+            StatementKind::VariableDeclaration { .. }
+        ));
+        assert!(matches!(
+            continued.blocks[1].statements[0].kind,
+            StatementKind::Assignment { .. }
+        ));
+        assert!(matches!(
+            continued.blocks[2].statements[0].kind,
+            StatementKind::Output { .. }
+        ));
+        assert_eq!(anonymous_body(&program, 1).blocks.len(), 1);
+    }
+
+    #[test]
+    fn distinguishes_function_declarations_definitions_and_implementations() {
+        let program = parse_ok(
+            "定义函数F，参数为整数A、浮点数B，返回整数类型。\n\
+             实现函数F。返回A加1。\n\
+             定义函数G。输出“完成”。\n",
+        );
+        assert_eq!(program.items.len(), 3);
+
+        let TopLevelKind::FunctionDeclaration(signature) = &program.items[0].kind else {
+            panic!("第一项应为函数声明");
+        };
+        assert_eq!(signature.parameters.len(), 2);
+        assert_eq!(
+            signature.return_type.as_ref().map(|node| node.kind),
+            Some(ValueType::Integer)
+        );
+        assert!(matches!(
+            program.items[1].kind,
+            TopLevelKind::FunctionImplementation { .. }
+        ));
+        assert!(matches!(
+            program.items[2].kind,
+            TopLevelKind::FunctionDefinition { .. }
+        ));
+    }
+
+    #[test]
+    fn parses_function_body_beginning_on_a_continued_line() {
+        let program = parse_ok("定义函数F，返回整数类型。【续下文】\n返回1。\n");
+        let TopLevelKind::FunctionDefinition { body, .. } = &program.items[0].kind else {
+            panic!("应为函数定义");
+        };
+        assert_eq!(body.blocks.len(), 1);
+        assert!(matches!(
+            body.blocks[0].statements[0].kind,
+            StatementKind::Return { .. }
+        ));
+    }
+
+    #[test]
+    fn preserves_expression_precedence_and_normalizes_symbol_operators() {
+        let program = parse_ok("输出1+2*3大于等于7并且非假。\n");
+        let StatementKind::Output { value } =
+            &anonymous_body(&program, 0).blocks[0].statements[0].kind
+        else {
+            panic!("应为输出语句");
+        };
+        let ExpressionKind::Binary {
+            operator: BinaryOperator::And,
+            left,
+            right,
+        } = &value.kind
+        else {
+            panic!("最外层应为逻辑与");
+        };
+        assert!(matches!(
+            left.kind,
+            ExpressionKind::Binary {
+                operator: BinaryOperator::GreaterEqual,
+                ..
+            }
+        ));
+        assert!(matches!(
+            right.kind,
+            ExpressionKind::Unary {
+                operator: UnaryOperator::Not,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn splits_string_text_and_interpolated_identifiers() {
+        let program = parse_ok("输出“甲《结果》乙《‘如果’》”。\n");
+        let StatementKind::Output { value } =
+            &anonymous_body(&program, 0).blocks[0].statements[0].kind
+        else {
+            panic!("应为输出语句");
+        };
+        let ExpressionKind::Literal(Literal::String(string)) = &value.kind else {
+            panic!("应为字符串字面量");
+        };
+        assert_eq!(string.parts.len(), 4);
+        assert!(matches!(
+            &string.parts[1],
+            StringPart::Interpolation(name) if name.kind.name() == "结果"
+        ));
+        assert!(matches!(
+            &string.parts[3],
+            StringPart::Interpolation(name)
+                if name.kind == IdentifierKind::Quoted("如果".to_owned())
+        ));
+    }
+
+    #[test]
+    fn parses_calls_with_all_allowed_argument_forms() {
+        let program = parse_ok("调用函数F，参数为1、A、函数G，赋值给结果。\n");
+        let StatementKind::FunctionCall(call) =
+            &anonymous_body(&program, 0).blocks[0].statements[0].kind
+        else {
+            panic!("应为函数调用");
+        };
+        assert_eq!(call.arguments.len(), 3);
+        assert!(matches!(
+            call.arguments[0].kind,
+            CallArgumentKind::Literal(Literal::Integer(_))
+        ));
+        assert!(matches!(
+            call.arguments[1].kind,
+            CallArgumentKind::Variable(_)
+        ));
+        assert!(matches!(
+            call.arguments[2].kind,
+            CallArgumentKind::FunctionReference(_)
+        ));
+        assert_eq!(
+            call.destination.as_ref().map(|name| name.kind.name()),
+            Some("结果")
+        );
+    }
+
+    #[test]
+    fn parses_every_simple_statement_form() {
+        let program = parse_ok(
+            "定义整数变量A等于1，外界变量B，删除变量A，删除函数F，\
+             令A等于2，输出A，A自增，A自减，A增加1，A减少1，\
+             调用函数F，返回A，结束程序，返回1。\n",
+        );
+        let statements = &anonymous_body(&program, 0).blocks[0].statements;
+        assert_eq!(statements.len(), 13);
+        assert!(matches!(
+            statements[0].kind,
+            StatementKind::VariableDeclaration {
+                initializer: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            statements[1].kind,
+            StatementKind::ExternalVariableDeclaration { .. }
+        ));
+        assert!(matches!(
+            statements[6].kind,
+            StatementKind::Step {
+                operator: StepOperator::Increment,
+                ..
+            }
+        ));
+        assert!(matches!(
+            statements[8].kind,
+            StatementKind::Adjust {
+                operator: AdjustOperator::Increase,
+                ..
+            }
+        ));
+        assert!(matches!(
+            statements[12].kind,
+            StatementKind::EndProgram { exit_code: Some(_) }
+        ));
+    }
+
+    #[test]
+    fn parses_infinite_loop_and_parenthesized_expression() {
+        let program = parse_ok("无限循环：输出（1+2）*3。\n");
+        let StatementKind::InfiniteLoop { body } =
+            &anonymous_body(&program, 0).blocks[0].statements[0].kind
+        else {
+            panic!("应为无限循环");
+        };
+        let StatementKind::Output { value } = &body.statements[0].kind else {
+            panic!("循环体应输出表达式");
+        };
+        assert!(matches!(
+            value.kind,
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Multiply,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn uses_semicolon_to_return_from_nested_control_structure() {
+        let program = parse_ok(
+            "如果A等于1，则如果B等于2，则输出“真”，否则，输出“假”；否则，输出“外层假”。\n",
+        );
+        let StatementKind::Conditional(outer) =
+            &anonymous_body(&program, 0).blocks[0].statements[0].kind
+        else {
+            panic!("应为外层条件结构");
+        };
+        assert!(outer.else_branch.is_some());
+        assert!(matches!(
+            outer.branches[0].body.statements[0].kind,
+            StatementKind::Conditional(_)
+        ));
+    }
+
+    #[test]
+    fn parses_loop_body_and_following_outer_block_separately() {
+        let program = parse_ok("当i小于10时，循环：输出i，i自增。输出“结束”。\n");
+        let body = anonymous_body(&program, 0);
+        assert_eq!(body.blocks.len(), 2);
+        let StatementKind::While {
+            body: loop_body, ..
+        } = &body.blocks[0].statements[0].kind
+        else {
+            panic!("第一块应为循环");
+        };
+        assert_eq!(loop_body.statements.len(), 2);
+        assert!(matches!(
+            body.blocks[1].statements[0].kind,
+            StatementKind::Output { .. }
+        ));
+    }
+
+    #[test]
+    fn reports_missing_period_and_recovers_at_the_next_line() {
+        let diagnostics =
+            parse("错误.ranyu", "输出1\n输出2\n输出3。\n").expect_err("前两行均缺少句号");
+        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(diagnostics[0].span.start.line, 1);
+        assert_eq!(diagnostics[1].span.start.line, 2);
+        assert!(diagnostics[0].message.contains("句号"));
+    }
+
+    #[test]
+    fn rejects_wrong_control_separator_and_dangling_continuation() {
+        let separator = parse("错误.ranyu", "如果真，则输出1；否则，输出2。\n")
+            .expect_err("普通分支后不能使用分号连接否则分支");
+        assert!(!separator.is_empty());
+
+        let continuation = parse("错误.ranyu", "输出1。【续】\n").expect_err("续行后需要代码");
+        assert!(
+            continuation
+                .iter()
+                .any(|item| item.message.contains("后续代码"))
+        );
+    }
+
+    #[test]
+    fn rejects_token_stream_without_eof() {
+        let tokens = lexer::lex("a", "输出1。").expect("词法分析应成功");
+        let diagnostics =
+            parse_tokens("a", &tokens[..tokens.len() - 1]).expect_err("缺少 EOF 应报错");
+        assert!(diagnostics[0].message.contains("文件结束标记"));
+    }
+}
