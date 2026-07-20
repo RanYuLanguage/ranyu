@@ -757,6 +757,7 @@ impl<'tokens> Parser<'tokens> {
         let token = self.current_token().clone();
         let kind = match token.kind {
             TokenKind::Keyword(Keyword::IntegerType) => ValueType::Integer,
+            TokenKind::Keyword(Keyword::LongIntegerType) => ValueType::LongInteger,
             TokenKind::Keyword(Keyword::FloatType) => ValueType::Float,
             TokenKind::Keyword(Keyword::StringType) => ValueType::String,
             TokenKind::Keyword(Keyword::BooleanType) => ValueType::Boolean,
@@ -1101,6 +1102,7 @@ mod tests {
             ("repeat.ranyu", include_str!("../examples/repeat.ranyu")),
             ("function.ranyu", include_str!("../examples/function.ranyu")),
             ("scope.ranyu", include_str!("../examples/scope.ranyu")),
+            ("numbers.ranyu", include_str!("../examples/numbers.ranyu")),
         ] {
             if let Err(diagnostics) = parse(file, source) {
                 panic!("{file} 解析失败：{diagnostics:#?}");

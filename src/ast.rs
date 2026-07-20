@@ -81,6 +81,7 @@ pub type TypeNode = Spanned<ValueType>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueType {
     Integer,
+    LongInteger,
     Float,
     String,
     Boolean,

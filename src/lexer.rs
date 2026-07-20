@@ -15,6 +15,7 @@ pub enum Keyword {
     Assign,
     Equal,
     IntegerType,
+    LongIntegerType,
     FloatType,
     StringType,
     BooleanType,
@@ -74,6 +75,7 @@ impl Keyword {
             Self::Assign => "令",
             Self::Equal => "等于",
             Self::IntegerType => "整数",
+            Self::LongIntegerType => "长整数",
             Self::FloatType => "浮点数",
             Self::StringType => "字符串",
             Self::BooleanType => "布尔",
@@ -150,6 +152,7 @@ const KEYWORDS: &[Keyword] = &[
     Keyword::Multiply,
     Keyword::Divide,
     Keyword::Remainder,
+    Keyword::LongIntegerType,
     Keyword::IntegerType,
     Keyword::FloatType,
     Keyword::BooleanType,
@@ -949,6 +952,7 @@ mod tests {
             ("repeat.ranyu", include_str!("../examples/repeat.ranyu")),
             ("function.ranyu", include_str!("../examples/function.ranyu")),
             ("scope.ranyu", include_str!("../examples/scope.ranyu")),
+            ("numbers.ranyu", include_str!("../examples/numbers.ranyu")),
         ] {
             if let Err(diagnostics) = lex(file, source) {
                 panic!("{file} 词法分析失败：{diagnostics:#?}");
