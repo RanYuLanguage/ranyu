@@ -110,12 +110,10 @@ pub type Statement = Spanned<StatementKind>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatementKind {
     VariableDeclaration {
-        value_type: TypeNode,
-        name: Identifier,
-        initializer: Option<Expression>,
+        declarations: Vec<VariableDeclaration>,
     },
     ExternalVariableDeclaration {
-        name: Identifier,
+        names: Vec<Identifier>,
     },
     DeleteVariable {
         name: Identifier,
@@ -157,6 +155,16 @@ pub enum StatementKind {
     InfiniteLoop {
         body: Block,
     },
+}
+
+/// 批量变量声明中的一个声明项。
+pub type VariableDeclaration = Spanned<VariableDeclarationKind>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariableDeclarationKind {
+    pub value_type: TypeNode,
+    pub name: Identifier,
+    pub initializer: Option<Expression>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

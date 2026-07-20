@@ -242,51 +242,59 @@ impl Analyzer {
 
     fn check_statement(&mut self, statement: &Statement, scope: &mut Scope) {
         match &statement.kind {
-            StatementKind::VariableDeclaration {
-                value_type,
-                name,
-                initializer,
-            } => {
-                let variable_name = name.kind.name().to_owned();
-                let already_declared = if scope.in_named_function {
-                    scope.locals.contains_key(&variable_name)
-                } else {
-                    self.globals.contains_key(&variable_name)
-                };
-                if already_declared {
-                    self.error(name.span, format!("变量“{variable_name}”已声明且尚未删除"));
-                }
-                if let Some(initializer) = initializer
-                    && let Some(actual) = self.check_expression(initializer, scope)
-                {
-                    self.require_assignable(
-                        value_type.kind,
-                        actual,
-                        initializer.span,
-                        "变量初始值",
-                    );
-                }
-                if !already_declared {
-                    let target = if scope.in_named_function {
-                        &mut scope.locals
+            StatementKind::VariableDeclaration { declarations } => {
+                for declaration in declarations {
+                    let variable_name = declaration.kind.name.kind.name().to_owned();
+                    let already_declared = if scope.in_named_function {
+                        scope.locals.contains_key(&variable_name)
                     } else {
-                        &mut self.globals
+                        self.globals.contains_key(&variable_name)
                     };
-                    target.insert(
-                        variable_name,
-                        VariableInfo {
-                            value_type: value_type.kind,
-                        },
-                    );
+                    if already_declared {
+                        self.error(
+                            declaration.kind.name.span,
+                            format!("变量“{variable_name}”已声明且尚未删除"),
+                        );
+                    }
+                    if let Some(initializer) = &declaration.kind.initializer
+                        && let Some(actual) = self.check_expression(initializer, scope)
+                    {
+                        self.require_assignable(
+                            declaration.kind.value_type.kind,
+                            actual,
+                            initializer.span,
+                            "变量初始值",
+                        );
+                    }
+                    if !already_declared {
+                        let target = if scope.in_named_function {
+                            &mut scope.locals
+                        } else {
+                            &mut self.globals
+                        };
+                        target.insert(
+                            variable_name,
+                            VariableInfo {
+                                value_type: declaration.kind.value_type.kind,
+                            },
+                        );
+                    }
                 }
             }
-            StatementKind::ExternalVariableDeclaration { name } => {
+            StatementKind::ExternalVariableDeclaration { names } => {
                 if !scope.in_named_function {
-                    self.error(name.span, "“外界变量”只能出现在命名函数体内");
-                } else if !self.globals.contains_key(name.kind.name()) {
-                    self.error(name.span, format!("外界变量“{}”尚未声明", name.kind.name()));
+                    self.error(statement.span, "“外界变量”只能出现在命名函数体内");
                 } else {
-                    scope.externals.insert(name.kind.name().to_owned());
+                    for name in names {
+                        if !self.globals.contains_key(name.kind.name()) {
+                            self.error(
+                                name.span,
+                                format!("外界变量“{}”尚未声明", name.kind.name()),
+                            );
+                        } else {
+                            scope.externals.insert(name.kind.name().to_owned());
+                        }
+                    }
                 }
             }
             StatementKind::DeleteVariable { name } => {
@@ -788,10 +796,28 @@ mod tests {
 
     #[test]
     fn rejects_undeclared_and_duplicate_variables() {
-        let errors = diagnostics("输出A。\n定义整数变量B，定义整数变量B。\n");
+        let errors = diagnostics("输出A。\n定义整数变量B、整数变量B。\n");
         assert!(errors.iter().any(|error| error.message.contains("变量“A”")));
         assert!(errors.iter().any(|error| error.message.contains("已声明")));
         assert!(errors.iter().all(|error| error.span.start.line > 0));
+    }
+
+    #[test]
+    fn checks_batch_declarations_from_left_to_right() {
+        let source = "定义整数变量A等于1、长整数变量B等于A加1、字符串变量C。\n\
+                      定义函数F。外界变量A、B、C，令A等于2。\n";
+        let program = parser::parse("a", source).expect("批量声明语法应合法");
+        analyze("a", program).expect("后项应能引用同批中已声明的前项");
+
+        let errors = diagnostics(
+            "定义整数变量A。\n\
+             定义函数F。外界变量A、不存在。\n",
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("外界变量“不存在”尚未声明"))
+        );
     }
 
     #[test]

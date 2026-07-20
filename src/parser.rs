@@ -6,7 +6,8 @@ use crate::{
         ConditionalBranch, Expression, ExpressionKind, FunctionBody, FunctionCall,
         FunctionSignature, Identifier, IdentifierKind, Literal, Parameter, ParameterKind, Program,
         Spanned, Statement, StatementKind, StepOperator, StringLiteral, StringPart, TopLevel,
-        TopLevelKind, TypeNode, UnaryOperator, ValueType,
+        TopLevelKind, TypeNode, UnaryOperator, ValueType, VariableDeclaration,
+        VariableDeclarationKind,
     },
     diagnostic::{Diagnostic, Position, Span},
     lexer::{self, Keyword, Operator, Punctuation, Token, TokenKind},
@@ -299,10 +300,7 @@ impl<'tokens> Parser<'tokens> {
         let kind = if self.at_keyword(Keyword::Define) {
             self.parse_variable_declaration()?
         } else if self.at_keyword(Keyword::ExternalVariable) {
-            self.advance();
-            StatementKind::ExternalVariableDeclaration {
-                name: self.parse_identifier("“外界变量”后需要变量名")?,
-            }
+            self.parse_external_variable_declaration()?
         } else if self.at_keyword(Keyword::DeleteVariable) {
             self.advance();
             StatementKind::DeleteVariable {
@@ -350,7 +348,16 @@ impl<'tokens> Parser<'tokens> {
 
     fn parse_variable_declaration(&mut self) -> ParseResult<StatementKind> {
         self.expect_keyword(Keyword::Define, "变量声明必须以“定义”开始")?;
+        let mut declarations = vec![self.parse_variable_declaration_item()?];
+        while self.consume_punctuation(Punctuation::ArgumentSeparator) {
+            declarations.push(self.parse_variable_declaration_item()?);
+        }
+        Ok(StatementKind::VariableDeclaration { declarations })
+    }
+
+    fn parse_variable_declaration_item(&mut self) -> ParseResult<VariableDeclaration> {
         let value_type = self.parse_type("“定义”后需要变量类型")?;
+        let start = value_type.span.start;
         self.expect_keyword(Keyword::Variable, "变量类型后需要“变量”")?;
         let name = self.parse_identifier("“变量”后需要变量名")?;
         let initializer = if self.consume_keyword(Keyword::Equal) {
@@ -358,11 +365,23 @@ impl<'tokens> Parser<'tokens> {
         } else {
             None
         };
-        Ok(StatementKind::VariableDeclaration {
-            value_type,
-            name,
-            initializer,
-        })
+        Ok(Spanned::new(
+            VariableDeclarationKind {
+                value_type,
+                name,
+                initializer,
+            },
+            Span::new(start, self.previous_end()),
+        ))
+    }
+
+    fn parse_external_variable_declaration(&mut self) -> ParseResult<StatementKind> {
+        self.expect_keyword(Keyword::ExternalVariable, "外界变量声明格式错误")?;
+        let mut names = vec![self.parse_identifier("“外界变量”后需要变量名")?];
+        while self.consume_punctuation(Punctuation::ArgumentSeparator) {
+            names.push(self.parse_identifier("顿号“、”后需要外界变量名")?);
+        }
+        Ok(StatementKind::ExternalVariableDeclaration { names })
     }
 
     fn parse_assignment(&mut self) -> ParseResult<StatementKind> {
@@ -1293,11 +1312,9 @@ mod tests {
         let statements = &anonymous_body(&program, 0).blocks[0].statements;
         assert_eq!(statements.len(), 13);
         assert!(matches!(
-            statements[0].kind,
-            StatementKind::VariableDeclaration {
-                initializer: Some(_),
-                ..
-            }
+            &statements[0].kind,
+            StatementKind::VariableDeclaration { declarations }
+                if declarations[0].kind.initializer.is_some()
         ));
         assert!(matches!(
             statements[1].kind,
@@ -1320,6 +1337,55 @@ mod tests {
         assert!(matches!(
             statements[12].kind,
             StatementKind::EndProgram { exit_code: Some(_) }
+        ));
+    }
+
+    #[test]
+    fn parses_batch_variable_and_external_declarations_as_single_statements() {
+        let program = parse_ok(
+            "定义整数变量A等于1、长整数变量B、字符串变量C，输出A。\n\
+             定义函数F。外界变量A、B、C，令A等于2。\n\
+             如果真，则定义整数变量D、字符串变量E；输出D。\n",
+        );
+        let statements = &anonymous_body(&program, 0).blocks[0].statements;
+        assert_eq!(statements.len(), 2);
+        let StatementKind::VariableDeclaration { declarations } = &statements[0].kind else {
+            panic!("第一条应为批量变量声明");
+        };
+        assert_eq!(declarations.len(), 3);
+        assert_eq!(
+            declarations
+                .iter()
+                .map(|declaration| declaration.kind.name.kind.name())
+                .collect::<Vec<_>>(),
+            ["A", "B", "C"]
+        );
+
+        let TopLevelKind::FunctionDefinition { body, .. } = &program.items[1].kind else {
+            panic!("第二项应为函数定义");
+        };
+        let StatementKind::ExternalVariableDeclaration { names } =
+            &body.blocks[0].statements[0].kind
+        else {
+            panic!("函数体第一条应为批量外界变量声明");
+        };
+        assert_eq!(
+            names
+                .iter()
+                .map(|name| name.kind.name())
+                .collect::<Vec<_>>(),
+            ["A", "B", "C"]
+        );
+
+        let statements = &anonymous_body(&program, 2).blocks[0].statements;
+        assert_eq!(statements.len(), 2);
+        let StatementKind::Conditional(conditional) = &statements[0].kind else {
+            panic!("第三项第一条应为条件结构");
+        };
+        assert!(matches!(
+            &conditional.branches[0].body.statements[0].kind,
+            StatementKind::VariableDeclaration { declarations }
+                if declarations.len() == 2
         ));
     }
 

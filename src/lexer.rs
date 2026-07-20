@@ -245,9 +245,10 @@ pub fn lex(file: impl Into<String>, source: &str) -> Result<Vec<Token>, Vec<Diag
     Lexer::new(file.into(), source).scan()
 }
 
-const BRACKET_ESCAPES: [(&str, &str); 18] = [
+const BRACKET_ESCAPES: [(&str, &str); 20] = [
     ("【换行】", "\n"),
     ("【制表】", "\t"),
+    ("【顿号】", "、"),
     ("【左方括号】", "【"),
     ("【右方括号】", "】"),
     ("【左书名号】", "《"),
@@ -264,6 +265,7 @@ const BRACKET_ESCAPES: [(&str, &str); 18] = [
     ("【”】", "”"),
     ("【‘】", "‘"),
     ("【’】", "’"),
+    ("【、】", "、"),
 ];
 
 pub(crate) fn decode_bracket_escape(source: &str) -> Option<(&'static str, &'static str)> {
@@ -973,12 +975,20 @@ mod tests {
     fn accepts_chinese_bracket_escapes_and_ignores_escaped_interpolation() {
         assert_eq!(
             kinds(
-                "“【左方括号】【右方括号】【换行】【制表】【左书名号】变量【右书名号】【左双引号】【右双引号】【左单引号】【右单引号】”"
+                "“【左方括号】【右方括号】【换行】【制表】【顿号】【、】【左书名号】变量【右书名号】【左双引号】【右双引号】【左单引号】【右单引号】”"
             ),
             vec![
                 TokenKind::StringLiteral(
-                    "【左方括号】【右方括号】【换行】【制表】【左书名号】变量【右书名号】【左双引号】【右双引号】【左单引号】【右单引号】".to_owned()
+                    "【左方括号】【右方括号】【换行】【制表】【顿号】【、】【左书名号】变量【右书名号】【左双引号】【右双引号】【左单引号】【右单引号】".to_owned()
                 ),
+                TokenKind::EndOfFile,
+            ]
+        );
+
+        assert_eq!(
+            kinds("‘甲【顿号】乙【、】丙’"),
+            vec![
+                TokenKind::QuotedIdentifier("甲、乙、丙".to_owned()),
                 TokenKind::EndOfFile,
             ]
         );

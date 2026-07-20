@@ -140,31 +140,35 @@ impl<'program> Interpreter<'program> {
 
     fn execute_statement(&mut self, statement: &Statement) -> RuntimeResult<Flow> {
         match &statement.kind {
-            StatementKind::VariableDeclaration {
-                value_type,
-                name,
-                initializer,
-            } => {
-                let value = if let Some(initializer) = initializer {
-                    let value = self.evaluate(initializer)?;
-                    self.coerce_value(value_type.kind, value, initializer.span)?
-                } else {
-                    default_value(value_type.kind)
-                };
-                self.current_variables_mut().insert(
-                    name.kind.name().to_owned(),
-                    Variable {
-                        declared_type: value_type.kind,
-                        value,
-                    },
-                );
+            StatementKind::VariableDeclaration { declarations } => {
+                for declaration in declarations {
+                    let value = if let Some(initializer) = &declaration.kind.initializer {
+                        let value = self.evaluate(initializer)?;
+                        self.coerce_value(
+                            declaration.kind.value_type.kind,
+                            value,
+                            initializer.span,
+                        )?
+                    } else {
+                        default_value(declaration.kind.value_type.kind)
+                    };
+                    self.current_variables_mut().insert(
+                        declaration.kind.name.kind.name().to_owned(),
+                        Variable {
+                            declared_type: declaration.kind.value_type.kind,
+                            value,
+                        },
+                    );
+                }
                 Ok(Flow::Next)
             }
-            StatementKind::ExternalVariableDeclaration { name } => {
+            StatementKind::ExternalVariableDeclaration { names } => {
                 let Some(frame) = self.frames.last_mut() else {
-                    return Err(self.runtime_error(name.span, "外界变量声明缺少函数调用帧"));
+                    return Err(self.runtime_error(statement.span, "外界变量声明缺少函数调用帧"));
                 };
-                frame.externals.insert(name.kind.name().to_owned());
+                for name in names {
+                    frame.externals.insert(name.kind.name().to_owned());
+                }
                 Ok(Flow::Next)
             }
             StatementKind::DeleteVariable { name } => {
@@ -777,6 +781,31 @@ mod tests {
              输出“《A》【换行】”。\n",
         );
         assert_eq!(result.output, "9\n2\n");
+    }
+
+    #[test]
+    fn executes_batch_variable_and_external_declarations() {
+        let result = run_ok(
+            "定义整数变量A等于1、长整数变量B等于A加1、字符串变量C等于“初始”。\n\
+             定义函数改。外界变量A、B、C，A增加2，B增加3，令C等于“完成”。\n\
+             调用函数改。\n\
+             输出“《A》，《B》，《C》【换行】”。\n",
+        );
+        assert_eq!(result.output, "3，5，完成\n");
+    }
+
+    #[test]
+    fn batch_declaration_executes_like_separate_declarations() {
+        let batch = run_ok(
+            "定义整数变量A等于1、长整数变量B等于A加1、字符串变量C。\n\
+             输出“《A》，《B》，《C》结束【换行】”。\n",
+        );
+        let separate = run_ok(
+            "定义整数变量A等于1，定义长整数变量B等于A加1，定义字符串变量C。\n\
+             输出“《A》，《B》，《C》结束【换行】”。\n",
+        );
+        assert_eq!(batch, separate);
+        assert_eq!(batch.output, "1，2，结束\n");
     }
 
     #[test]
