@@ -5,8 +5,21 @@
 
 pub mod ast;
 pub mod diagnostic;
+pub mod interpreter;
 pub mod lexer;
 pub mod parser;
+pub mod semantic;
+
+use diagnostic::Diagnostic;
+use interpreter::ExecutionResult;
 
 /// 当前语言规范草案版本。
 pub const LANGUAGE_SPEC_VERSION: &str = "0.1";
+
+/// 解析、检查并执行一份然语源码。
+pub fn run(file: impl Into<String>, source: &str) -> Result<ExecutionResult, Vec<Diagnostic>> {
+    let file = file.into();
+    let program = parser::parse(file.clone(), source)?;
+    let checked = semantic::analyze(file, program)?;
+    interpreter::interpret(&checked).map_err(|diagnostic| vec![diagnostic])
+}

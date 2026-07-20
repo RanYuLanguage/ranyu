@@ -1,0 +1,884 @@
+//! 然语树遍历解释器。
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use crate::{
+    ast::{
+        AdjustOperator, BinaryOperator, Block, CallArgumentKind, Conditional, Expression,
+        ExpressionKind, FunctionBody, FunctionCall, Identifier, Literal, Statement, StatementKind,
+        StepOperator, StringPart, TopLevelKind, UnaryOperator, ValueType,
+    },
+    diagnostic::{Diagnostic, Span},
+    semantic::{CheckedProgram, FunctionId},
+};
+
+/// 程序执行结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionResult {
+    pub output: String,
+    pub exit_code: i32,
+}
+
+/// 运行时值。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Integer(i32),
+    LongInteger(i64),
+    Float(f64),
+    String(String),
+    Boolean(bool),
+    FunctionReference(FunctionId),
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Integer(value) => write!(formatter, "{value}"),
+            Self::LongInteger(value) => write!(formatter, "{value}"),
+            Self::Float(value) => write!(formatter, "{value}"),
+            Self::String(value) => formatter.write_str(value),
+            Self::Boolean(true) => formatter.write_str("真"),
+            Self::Boolean(false) => formatter.write_str("假"),
+            Self::FunctionReference(id) => write!(formatter, "<函数#{}>", id.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Variable {
+    declared_type: ValueType,
+    value: Value,
+}
+
+#[derive(Default)]
+struct Frame {
+    locals: HashMap<String, Variable>,
+    externals: HashSet<String>,
+}
+
+enum Flow {
+    Next,
+    Return(Value),
+    Break,
+    Continue,
+    Exit(i32),
+}
+
+/// 执行一份已经通过语义检查的程序。
+pub fn interpret(program: &CheckedProgram) -> Result<ExecutionResult, Diagnostic> {
+    Interpreter::new(program).execute()
+}
+
+struct Interpreter<'program> {
+    checked: &'program CheckedProgram,
+    globals: HashMap<String, Variable>,
+    frames: Vec<Frame>,
+    active_functions: HashMap<String, FunctionId>,
+    output: String,
+}
+
+impl<'program> Interpreter<'program> {
+    fn new(checked: &'program CheckedProgram) -> Self {
+        Self {
+            checked,
+            globals: HashMap::new(),
+            frames: Vec::new(),
+            active_functions: HashMap::new(),
+            output: String::new(),
+        }
+    }
+
+    fn execute(mut self) -> Result<ExecutionResult, Diagnostic> {
+        for item in &self.checked.program.items {
+            let flow = match &item.kind {
+                TopLevelKind::AnonymousFunction(body) => self.execute_body(body)?,
+                TopLevelKind::FunctionDeclaration(signature)
+                | TopLevelKind::FunctionDefinition { signature, .. } => {
+                    if let Some(id) = self.checked.declarations.get(&item.span.start.offset) {
+                        self.active_functions
+                            .insert(signature.name.kind.name().to_owned(), *id);
+                    }
+                    Flow::Next
+                }
+                TopLevelKind::FunctionImplementation { .. } => Flow::Next,
+            };
+            if let Flow::Exit(exit_code) = flow {
+                return Ok(ExecutionResult {
+                    output: self.output,
+                    exit_code,
+                });
+            }
+        }
+
+        Ok(ExecutionResult {
+            output: self.output,
+            exit_code: 0,
+        })
+    }
+
+    fn execute_body(&mut self, body: &FunctionBody) -> RuntimeResult<Flow> {
+        for block in &body.blocks {
+            let flow = self.execute_block(block)?;
+            if !matches!(flow, Flow::Next) {
+                return Ok(flow);
+            }
+        }
+        Ok(Flow::Next)
+    }
+
+    fn execute_block(&mut self, block: &Block) -> RuntimeResult<Flow> {
+        for statement in &block.statements {
+            let flow = self.execute_statement(statement)?;
+            if !matches!(flow, Flow::Next) {
+                return Ok(flow);
+            }
+        }
+        Ok(Flow::Next)
+    }
+
+    fn execute_statement(&mut self, statement: &Statement) -> RuntimeResult<Flow> {
+        match &statement.kind {
+            StatementKind::VariableDeclaration {
+                value_type,
+                name,
+                initializer,
+            } => {
+                let value = if let Some(initializer) = initializer {
+                    let value = self.evaluate(initializer)?;
+                    self.coerce_value(value_type.kind, value, initializer.span)?
+                } else {
+                    default_value(value_type.kind)
+                };
+                self.current_variables_mut().insert(
+                    name.kind.name().to_owned(),
+                    Variable {
+                        declared_type: value_type.kind,
+                        value,
+                    },
+                );
+                Ok(Flow::Next)
+            }
+            StatementKind::ExternalVariableDeclaration { name } => {
+                let Some(frame) = self.frames.last_mut() else {
+                    return Err(self.runtime_error(name.span, "外界变量声明缺少函数调用帧"));
+                };
+                frame.externals.insert(name.kind.name().to_owned());
+                Ok(Flow::Next)
+            }
+            StatementKind::DeleteVariable { name } => {
+                self.current_variables_mut().remove(name.kind.name());
+                Ok(Flow::Next)
+            }
+            StatementKind::DeleteFunction { name } => {
+                self.active_functions.remove(name.kind.name());
+                Ok(Flow::Next)
+            }
+            StatementKind::Assignment { target, value } => {
+                let value = self.evaluate(value)?;
+                self.assign(target, value)?;
+                Ok(Flow::Next)
+            }
+            StatementKind::Output { value } => {
+                let value = self.evaluate(value)?;
+                self.output.push_str(&value.to_string());
+                Ok(Flow::Next)
+            }
+            StatementKind::Step { target, operator } => {
+                let current = self.read(target)?;
+                let amount = Value::Integer(1);
+                let operator = match operator {
+                    StepOperator::Increment => BinaryOperator::Add,
+                    StepOperator::Decrement => BinaryOperator::Subtract,
+                };
+                let value = self.evaluate_binary(operator, current, amount, statement.span)?;
+                self.assign(target, value)?;
+                Ok(Flow::Next)
+            }
+            StatementKind::Adjust {
+                target,
+                operator,
+                value,
+            } => {
+                let current = self.read(target)?;
+                let amount = self.evaluate(value)?;
+                let operator = match operator {
+                    AdjustOperator::Increase => BinaryOperator::Add,
+                    AdjustOperator::Decrease => BinaryOperator::Subtract,
+                };
+                let value = self.evaluate_binary(operator, current, amount, statement.span)?;
+                self.assign(target, value)?;
+                Ok(Flow::Next)
+            }
+            StatementKind::Break => Ok(Flow::Break),
+            StatementKind::Continue => Ok(Flow::Continue),
+            StatementKind::FunctionCall(call) => self.execute_call(call, statement.span),
+            StatementKind::Return { value } => Ok(Flow::Return(self.evaluate(value)?)),
+            StatementKind::EndProgram { exit_code } => {
+                let exit_code = if let Some(exit_code) = exit_code {
+                    match self.evaluate(exit_code)? {
+                        Value::Integer(value) => value,
+                        Value::LongInteger(value) => i32::try_from(value).map_err(|_| {
+                            self.runtime_error(exit_code.span, "程序退出码超出 i32 范围")
+                        })?,
+                        _ => {
+                            return Err(self.runtime_error(exit_code.span, "程序退出码必须是整数"));
+                        }
+                    }
+                } else {
+                    0
+                };
+                Ok(Flow::Exit(exit_code))
+            }
+            StatementKind::Expression(expression) => {
+                self.evaluate(expression)?;
+                Ok(Flow::Next)
+            }
+            StatementKind::Conditional(conditional) => self.execute_conditional(conditional),
+            StatementKind::While { condition, body } => {
+                loop {
+                    if !self.evaluate_boolean(condition)? {
+                        break;
+                    }
+                    match self.execute_block(body)? {
+                        Flow::Next | Flow::Continue => {}
+                        Flow::Break => break,
+                        flow => return Ok(flow),
+                    }
+                }
+                Ok(Flow::Next)
+            }
+            StatementKind::InfiniteLoop { body } => {
+                loop {
+                    match self.execute_block(body)? {
+                        Flow::Next | Flow::Continue => {}
+                        Flow::Break => break,
+                        flow => return Ok(flow),
+                    }
+                }
+                Ok(Flow::Next)
+            }
+        }
+    }
+
+    fn execute_conditional(&mut self, conditional: &Conditional) -> RuntimeResult<Flow> {
+        for branch in &conditional.branches {
+            if self.evaluate_boolean(&branch.condition)? {
+                return self.execute_block(&branch.body);
+            }
+        }
+        if let Some(else_branch) = &conditional.else_branch {
+            self.execute_block(else_branch)
+        } else {
+            Ok(Flow::Next)
+        }
+    }
+
+    fn execute_call(&mut self, call: &FunctionCall, span: Span) -> RuntimeResult<Flow> {
+        let Some(id) = self
+            .checked
+            .calls
+            .get(&call.callee.span.start.offset)
+            .copied()
+        else {
+            return Err(self.runtime_error(call.callee.span, "函数调用缺少语义绑定"));
+        };
+        let record = &self.checked.functions[id.0];
+        let Some(body) = &record.body else {
+            return Err(self.runtime_error(call.callee.span, "调用的函数没有实现"));
+        };
+
+        let mut values = Vec::new();
+        for argument in &call.arguments {
+            let value = match &argument.kind {
+                CallArgumentKind::Literal(literal) => {
+                    self.evaluate_literal(literal, argument.span)?
+                }
+                CallArgumentKind::Variable(identifier) => self.read(identifier)?,
+                CallArgumentKind::FunctionReference(identifier) => {
+                    let Some(reference_id) = self
+                        .checked
+                        .function_references
+                        .get(&identifier.span.start.offset)
+                    else {
+                        return Err(self.runtime_error(identifier.span, "函数引用缺少语义绑定"));
+                    };
+                    Value::FunctionReference(*reference_id)
+                }
+            };
+            values.push(value);
+        }
+
+        let mut frame = Frame::default();
+        for (parameter, value) in record.signature.parameters.iter().zip(values) {
+            let value = self.coerce_value(parameter.kind.value_type.kind, value, parameter.span)?;
+            frame.locals.insert(
+                parameter.kind.name.kind.name().to_owned(),
+                Variable {
+                    declared_type: parameter.kind.value_type.kind,
+                    value,
+                },
+            );
+        }
+        self.frames.push(frame);
+        let result = self.execute_body(body);
+        self.frames.pop();
+
+        match result? {
+            Flow::Return(value) => {
+                if let Some(destination) = &call.destination {
+                    self.assign(destination, value)?;
+                }
+                Ok(Flow::Next)
+            }
+            Flow::Next => Ok(Flow::Next),
+            Flow::Exit(code) => Ok(Flow::Exit(code)),
+            Flow::Break | Flow::Continue => {
+                Err(self.runtime_error(span, "函数调用泄漏了循环控制状态"))
+            }
+        }
+    }
+
+    fn evaluate(&mut self, expression: &Expression) -> RuntimeResult<Value> {
+        match &expression.kind {
+            ExpressionKind::Literal(literal) => self.evaluate_literal(literal, expression.span),
+            ExpressionKind::Identifier(identifier) => self.read(identifier),
+            ExpressionKind::Unary { operator, operand } => {
+                if *operator == UnaryOperator::Negative
+                    && let ExpressionKind::Literal(Literal::Integer(value)) = &operand.kind
+                {
+                    return parse_integer_literal(value, true).ok_or_else(|| {
+                        self.runtime_error(expression.span, "负整数字面量超出长整数范围")
+                    });
+                }
+                let value = self.evaluate(operand)?;
+                match (operator, value) {
+                    (
+                        UnaryOperator::Positive,
+                        value @ (Value::Integer(_) | Value::LongInteger(_) | Value::Float(_)),
+                    ) => Ok(value),
+                    (UnaryOperator::Negative, Value::Integer(value)) => value
+                        .checked_neg()
+                        .map(Value::Integer)
+                        .ok_or_else(|| self.runtime_error(expression.span, "整数取负溢出")),
+                    (UnaryOperator::Negative, Value::LongInteger(value)) => value
+                        .checked_neg()
+                        .map(Value::LongInteger)
+                        .ok_or_else(|| self.runtime_error(expression.span, "长整数取负溢出")),
+                    (UnaryOperator::Negative, Value::Float(value)) => Ok(Value::Float(-value)),
+                    (UnaryOperator::Not, Value::Boolean(value)) => Ok(Value::Boolean(!value)),
+                    _ => Err(self.runtime_error(expression.span, "一元运算的值类型不正确")),
+                }
+            }
+            ExpressionKind::Binary {
+                left,
+                operator,
+                right,
+            } => {
+                if *operator == BinaryOperator::And {
+                    let left = self.evaluate_boolean(left)?;
+                    return if left {
+                        Ok(Value::Boolean(self.evaluate_boolean(right)?))
+                    } else {
+                        Ok(Value::Boolean(false))
+                    };
+                }
+                if *operator == BinaryOperator::Or {
+                    let left = self.evaluate_boolean(left)?;
+                    return if left {
+                        Ok(Value::Boolean(true))
+                    } else {
+                        Ok(Value::Boolean(self.evaluate_boolean(right)?))
+                    };
+                }
+                let left_value = self.evaluate(left)?;
+                let right_value = self.evaluate(right)?;
+                self.evaluate_binary(*operator, left_value, right_value, expression.span)
+            }
+        }
+    }
+
+    fn evaluate_literal(&mut self, literal: &Literal, span: Span) -> RuntimeResult<Value> {
+        match literal {
+            Literal::Integer(value) => value
+                .parse::<i32>()
+                .map(Value::Integer)
+                .or_else(|_| value.parse::<i64>().map(Value::LongInteger))
+                .map_err(|_| self.runtime_error(span, "整数字面量超出长整数范围")),
+            Literal::Float(value) => value
+                .parse()
+                .map(Value::Float)
+                .map_err(|_| self.runtime_error(span, "浮点数字面量超出范围")),
+            Literal::Boolean(value) => Ok(Value::Boolean(*value)),
+            Literal::String(string) => {
+                let mut value = String::new();
+                for part in &string.parts {
+                    match part {
+                        StringPart::Text(text) => value.push_str(text),
+                        StringPart::Interpolation(identifier) => {
+                            value.push_str(&self.read(identifier)?.to_string());
+                        }
+                    }
+                }
+                Ok(Value::String(value))
+            }
+        }
+    }
+
+    fn evaluate_binary(
+        &self,
+        operator: BinaryOperator,
+        left: Value,
+        right: Value,
+        span: Span,
+    ) -> RuntimeResult<Value> {
+        use BinaryOperator::{
+            Add, Divide, Equal, Greater, GreaterEqual, Less, LessEqual, Multiply, NotEqual,
+            Remainder, Subtract,
+        };
+        match operator {
+            Add | Subtract | Multiply | Divide | Remainder => {
+                self.numeric_binary(operator, left, right, span)
+            }
+            Equal | NotEqual => {
+                let equal = values_equal(&left, &right);
+                Ok(Value::Boolean(if operator == Equal {
+                    equal
+                } else {
+                    !equal
+                }))
+            }
+            Greater | Less | GreaterEqual | LessEqual => {
+                let ordering = compare_numeric(left, right)
+                    .ok_or_else(|| self.runtime_error(span, "大小比较两侧必须是数值"))?;
+                let result = match operator {
+                    Greater => ordering == Ordering::Greater,
+                    Less => ordering == Ordering::Less,
+                    GreaterEqual => ordering != Ordering::Less,
+                    LessEqual => ordering != Ordering::Greater,
+                    _ => unreachable!("已由外层匹配限制为比较运算"),
+                };
+                Ok(Value::Boolean(result))
+            }
+            BinaryOperator::And | BinaryOperator::Or => {
+                Err(self.runtime_error(span, "逻辑运算应通过短路求值"))
+            }
+        }
+    }
+
+    fn numeric_binary(
+        &self,
+        operator: BinaryOperator,
+        left: Value,
+        right: Value,
+        span: Span,
+    ) -> RuntimeResult<Value> {
+        use BinaryOperator::{Add, Divide, Multiply, Remainder, Subtract};
+        match (left, right) {
+            (Value::Integer(left), Value::Integer(right)) => {
+                if matches!(operator, Divide | Remainder) && right == 0 {
+                    return Err(self.runtime_error(span, "除数不能为零"));
+                }
+                let value = match operator {
+                    Add => left.checked_add(right),
+                    Subtract => left.checked_sub(right),
+                    Multiply => left.checked_mul(right),
+                    Divide => left.checked_div(right),
+                    Remainder => left.checked_rem(right),
+                    _ => None,
+                };
+                value
+                    .map(Value::Integer)
+                    .ok_or_else(|| self.runtime_error(span, "整数运算溢出"))
+            }
+            (Value::Integer(left), Value::LongInteger(right)) => {
+                self.long_integer_binary(operator, i64::from(left), right, span)
+            }
+            (Value::LongInteger(left), Value::Integer(right)) => {
+                self.long_integer_binary(operator, left, i64::from(right), span)
+            }
+            (Value::LongInteger(left), Value::LongInteger(right)) => {
+                self.long_integer_binary(operator, left, right, span)
+            }
+            (left, right) => {
+                let (left, right) = numeric_pair(left, right)
+                    .ok_or_else(|| self.runtime_error(span, "算术运算两侧必须是数值"))?;
+                if matches!(operator, Divide | Remainder) && right == 0.0 {
+                    return Err(self.runtime_error(span, "除数不能为零"));
+                }
+                let value = match operator {
+                    Add => left + right,
+                    Subtract => left - right,
+                    Multiply => left * right,
+                    Divide => left / right,
+                    Remainder => left % right,
+                    _ => unreachable!("已由外层匹配限制为算术运算"),
+                };
+                if value.is_finite() {
+                    Ok(Value::Float(value))
+                } else {
+                    Err(self.runtime_error(span, "浮点运算结果不是有限数"))
+                }
+            }
+        }
+    }
+
+    fn long_integer_binary(
+        &self,
+        operator: BinaryOperator,
+        left: i64,
+        right: i64,
+        span: Span,
+    ) -> RuntimeResult<Value> {
+        use BinaryOperator::{Add, Divide, Multiply, Remainder, Subtract};
+        if matches!(operator, Divide | Remainder) && right == 0 {
+            return Err(self.runtime_error(span, "除数不能为零"));
+        }
+        let value = match operator {
+            Add => left.checked_add(right),
+            Subtract => left.checked_sub(right),
+            Multiply => left.checked_mul(right),
+            Divide => left.checked_div(right),
+            Remainder => left.checked_rem(right),
+            _ => None,
+        };
+        value
+            .map(Value::LongInteger)
+            .ok_or_else(|| self.runtime_error(span, "长整数运算溢出"))
+    }
+
+    fn evaluate_boolean(&mut self, expression: &Expression) -> RuntimeResult<bool> {
+        match self.evaluate(expression)? {
+            Value::Boolean(value) => Ok(value),
+            _ => Err(self.runtime_error(expression.span, "条件必须是布尔值")),
+        }
+    }
+
+    fn read(&self, identifier: &Identifier) -> RuntimeResult<Value> {
+        let name = identifier.kind.name();
+        if let Some(frame) = self.frames.last()
+            && let Some(variable) = frame.locals.get(name)
+        {
+            return Ok(variable.value.clone());
+        }
+        self.globals
+            .get(name)
+            .map(|variable| variable.value.clone())
+            .ok_or_else(|| {
+                self.runtime_error(identifier.span, format!("变量“{name}”在运行时不存在"))
+            })
+    }
+
+    fn assign(&mut self, identifier: &Identifier, value: Value) -> RuntimeResult<()> {
+        let name = identifier.kind.name();
+        if let Some(declared_type) = self
+            .frames
+            .last()
+            .and_then(|frame| frame.locals.get(name))
+            .map(|variable| variable.declared_type)
+        {
+            let value = self.coerce_value(declared_type, value, identifier.span)?;
+            if let Some(variable) = self
+                .frames
+                .last_mut()
+                .and_then(|frame| frame.locals.get_mut(name))
+            {
+                variable.value = value;
+                return Ok(());
+            }
+        } else if self
+            .frames
+            .last()
+            .is_some_and(|frame| frame.externals.contains(name))
+            && let Some(declared_type) = self
+                .globals
+                .get(name)
+                .map(|variable| variable.declared_type)
+        {
+            let value = self.coerce_value(declared_type, value, identifier.span)?;
+            if let Some(variable) = self.globals.get_mut(name) {
+                variable.value = value;
+                return Ok(());
+            }
+        } else if self.frames.is_empty()
+            && let Some(declared_type) = self
+                .globals
+                .get(name)
+                .map(|variable| variable.declared_type)
+        {
+            let value = self.coerce_value(declared_type, value, identifier.span)?;
+            if let Some(variable) = self.globals.get_mut(name) {
+                variable.value = value;
+                return Ok(());
+            }
+        }
+        Err(self.runtime_error(
+            identifier.span,
+            format!("变量“{name}”不可写或在运行时不存在"),
+        ))
+    }
+
+    fn current_variables_mut(&mut self) -> &mut HashMap<String, Variable> {
+        if let Some(frame) = self.frames.last_mut() {
+            &mut frame.locals
+        } else {
+            &mut self.globals
+        }
+    }
+
+    fn coerce_value(&self, expected: ValueType, value: Value, _span: Span) -> RuntimeResult<Value> {
+        match (expected, value) {
+            (ValueType::LongInteger, Value::Integer(value)) => {
+                Ok(Value::LongInteger(i64::from(value)))
+            }
+            (ValueType::Float, Value::Integer(value)) => Ok(Value::Float(f64::from(value))),
+            (ValueType::Float, Value::LongInteger(value)) => Ok(Value::Float(value as f64)),
+            (_, value) => Ok(value),
+        }
+    }
+
+    fn runtime_error(&self, span: Span, message: impl Into<String>) -> Diagnostic {
+        Diagnostic::error(self.checked.file.clone(), message, span)
+    }
+}
+
+type RuntimeResult<T> = Result<T, Diagnostic>;
+
+fn default_value(value_type: ValueType) -> Value {
+    match value_type {
+        ValueType::Integer => Value::Integer(0),
+        ValueType::LongInteger => Value::LongInteger(0),
+        ValueType::Float => Value::Float(0.0),
+        ValueType::String => Value::String(String::new()),
+        ValueType::Boolean => Value::Boolean(false),
+    }
+}
+
+fn parse_integer_literal(value: &str, negative: bool) -> Option<Value> {
+    let magnitude = value.parse::<i128>().ok()?;
+    let value = if negative {
+        magnitude.checked_neg()?
+    } else {
+        magnitude
+    };
+    if let Ok(value) = i32::try_from(value) {
+        Some(Value::Integer(value))
+    } else {
+        i64::try_from(value).ok().map(Value::LongInteger)
+    }
+}
+
+fn numeric_pair(left: Value, right: Value) -> Option<(f64, f64)> {
+    Some((as_float(left)?, as_float(right)?))
+}
+
+fn compare_numeric(left: Value, right: Value) -> Option<Ordering> {
+    match (left, right) {
+        (Value::Integer(left), Value::Integer(right)) => Some(left.cmp(&right)),
+        (Value::LongInteger(left), Value::LongInteger(right)) => Some(left.cmp(&right)),
+        (Value::Integer(left), Value::LongInteger(right)) => Some(i64::from(left).cmp(&right)),
+        (Value::LongInteger(left), Value::Integer(right)) => Some(left.cmp(&i64::from(right))),
+        (left, right) => as_float(left)?.partial_cmp(&as_float(right)?),
+    }
+}
+
+fn as_float(value: Value) -> Option<f64> {
+    match value {
+        Value::Integer(value) => Some(f64::from(value)),
+        Value::LongInteger(value) => Some(value as f64),
+        Value::Float(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn values_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Integer(left), Value::Integer(right)) => left == right,
+        (Value::LongInteger(left), Value::LongInteger(right)) => left == right,
+        (Value::Integer(left), Value::LongInteger(right)) => i64::from(*left) == *right,
+        (Value::LongInteger(left), Value::Integer(right)) => *left == i64::from(*right),
+        (Value::Float(left), Value::Float(right)) => left == right,
+        (Value::Integer(left), Value::Float(right)) => f64::from(*left) == *right,
+        (Value::Float(left), Value::Integer(right)) => *left == f64::from(*right),
+        (Value::LongInteger(left), Value::Float(right)) => *left as f64 == *right,
+        (Value::Float(left), Value::LongInteger(right)) => *left == *right as f64,
+        (Value::String(left), Value::String(right)) => left == right,
+        (Value::Boolean(left), Value::Boolean(right)) => left == right,
+        (Value::FunctionReference(left), Value::FunctionReference(right)) => left == right,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::run;
+
+    fn run_ok(source: &str) -> super::ExecutionResult {
+        run("执行测试.ranyu", source)
+            .unwrap_or_else(|diagnostics| panic!("程序应成功执行：{diagnostics:#?}"))
+    }
+
+    #[test]
+    fn executes_arithmetic_condition_loop_and_interpolation() {
+        let result = run_ok(
+            "定义整数变量A等于1，A增加2。\n\
+             当A小于5时，循环：A自增。\n\
+             如果A等于5，则输出“结果《A》【换行】”，否则，输出“错误【换行】”。\n",
+        );
+        assert_eq!(result.output, "结果5\n");
+        assert_eq!(result.exit_code, 0);
+    }
+
+    #[test]
+    fn executes_named_function_with_local_scope_and_return_value() {
+        let result = run_ok(
+            "定义函数求和，参数为整数A、整数B，返回整数类型。\
+             定义整数变量结果等于A加B，返回结果。\n\
+             定义整数变量结果。\n\
+             调用函数求和，参数为2、3，赋值给结果。\n\
+             输出“《结果》【换行】”。\n",
+        );
+        assert_eq!(result.output, "5\n");
+    }
+
+    #[test]
+    fn executes_recursive_function() {
+        let result = run_ok(
+            "定义函数计数，参数为整数N，返回整数类型。\
+             如果N等于0，则返回0；定义整数变量下一个等于N减1，\
+             调用函数计数，参数为下一个，赋值给下一个，返回下一个加1。\n\
+             定义整数变量结果。\n\
+             调用函数计数，参数为4，赋值给结果。\n\
+             输出“《结果》【换行】”。\n",
+        );
+        assert_eq!(result.output, "4\n");
+    }
+
+    #[test]
+    fn supports_break_continue_and_short_circuit_logic() {
+        let result = run_ok(
+            "定义整数变量i等于0。\n\
+             当i小于5时，循环：i自增，如果i等于2，则继续循环；\
+             如果i等于4，则跳出循环；输出“《i》【换行】”。\n\
+             如果假并且1除以0等于0，则输出“错误【换行】”，否则，输出“完成【换行】”。\n",
+        );
+        assert_eq!(result.output, "1\n3\n完成\n");
+    }
+
+    #[test]
+    fn modifies_external_variable_but_preserves_shadowing_local() {
+        let result = run_ok(
+            "定义整数变量A等于1。\n\
+             定义函数改。外界变量A。令A等于2。\n\
+             定义函数影。定义整数变量A等于9，输出“《A》【换行】”。\n\
+             调用函数改。\n\
+             调用函数影。\n\
+             输出“《A》【换行】”。\n",
+        );
+        assert_eq!(result.output, "9\n2\n");
+    }
+
+    #[test]
+    fn binds_calls_to_redeclaration_after_function_deletion() {
+        let result = run_ok(
+            "定义函数F。输出“1【换行】”。\n\
+             调用函数F。\n\
+             删除函数F。\n\
+             定义函数F。输出“2【换行】”。\n\
+             调用函数F。\n",
+        );
+        assert_eq!(result.output, "1\n2\n");
+    }
+
+    #[test]
+    fn end_program_stops_all_execution_and_returns_code() {
+        let result = run_ok("输出“开始【换行】”。结束程序，返回7。输出“不可达”。\n");
+        assert_eq!(result.output, "开始\n");
+        assert_eq!(result.exit_code, 7);
+    }
+
+    #[test]
+    fn output_only_writes_explicit_line_ends() {
+        let result = run_ok("输出“甲”，输出“乙【换行】”，输出“丙”。\n");
+        assert_eq!(result.output, "甲乙\n丙");
+    }
+
+    #[test]
+    fn reports_division_by_zero_without_panicking() {
+        let diagnostics = run("运行错误.ranyu", "输出1除以0。\n").expect_err("除零应失败");
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].message.contains("除数不能为零"));
+        assert_eq!(diagnostics[0].span.start.line, 1);
+    }
+
+    #[test]
+    fn accepts_the_minimum_long_integer_literal_through_unary_minus() {
+        let result = run_ok("输出-9223372036854775808，输出“【换行】”。\n");
+        assert_eq!(result.output, "-9223372036854775808\n");
+    }
+
+    #[test]
+    fn distinguishes_integer_and_long_integer_ranges() {
+        let result = run_ok(
+            "定义整数变量A等于2147483647。\n\
+             定义长整数变量B等于2147483648。\n\
+             令B等于B加1，输出A，输出“【换行】”，输出B，输出“【换行】”。\n",
+        );
+        assert_eq!(result.output, "2147483647\n2147483649\n");
+
+        let type_error = run("类型错误.ranyu", "定义整数变量A等于2147483648。\n")
+            .expect_err("长整数字面量不能隐式缩窄为整数");
+        assert!(type_error[0].message.contains("类型不兼容"));
+
+        let overflow = run("溢出.ranyu", "输出2147483647加1。\n").expect_err("整数运算应检查溢出");
+        assert!(overflow[0].message.contains("整数运算溢出"));
+    }
+
+    #[test]
+    fn executes_all_repository_examples() {
+        let cases = [
+            (
+                "hello.ranyu",
+                include_str!("../examples/hello.ranyu"),
+                "你好，世界。\n",
+            ),
+            (
+                "if.ranyu",
+                include_str!("../examples/if.ranyu"),
+                "真。假。\n",
+            ),
+            (
+                "repeat.ranyu",
+                include_str!("../examples/repeat.ranyu"),
+                "现在i是0。最后i是1。\n",
+            ),
+            (
+                "function.ranyu",
+                include_str!("../examples/function.ranyu"),
+                "结果是3。结果是2。没有返回值。重新声明后的函数。\n",
+            ),
+            (
+                "scope.ranyu",
+                include_str!("../examples/scope.ranyu"),
+                "局部变量是2。外部变量是1。修改后的外部变量是2。\n",
+            ),
+            (
+                "numbers.ranyu",
+                include_str!("../examples/numbers.ranyu"),
+                "整数：2147483647，长整数：2147483649。\n",
+            ),
+            (
+                "string.ranyu",
+                include_str!("../examples/string.ranyu"),
+                "插值：然语；方括号：【内容】；书名号：《内容》；双引号：“内容”；单引号：‘内容’；制表：\t结束。\n",
+            ),
+        ];
+
+        for (file, source, expected) in cases {
+            let result = run(file, source)
+                .unwrap_or_else(|diagnostics| panic!("{file} 执行失败：{diagnostics:#?}"));
+            assert_eq!(result.output, expected, "{file}");
+        }
+    }
+}
