@@ -273,8 +273,7 @@ impl<'tokens> Parser<'tokens> {
                     break;
                 }
                 if self.next_is_block_end() {
-                    self.advance();
-                    break;
+                    return Err(self.error_current("中文分号“；”后需要外层语句"));
                 }
                 self.advance();
                 continue;
@@ -1459,6 +1458,14 @@ mod tests {
         let separator = parse("错误.ranyu", "如果真，则输出1；否则，输出2。\n")
             .expect_err("普通分支后不能使用分号连接否则分支");
         assert!(!separator.is_empty());
+
+        let trailing_semicolon =
+            parse("错误.ranyu", "无限循环：跳出循环；\n").expect_err("分号后必须有外层语句");
+        assert!(
+            trailing_semicolon
+                .iter()
+                .any(|item| item.message.contains("分号") && item.message.contains("外层语句"))
+        );
 
         let continuation = parse("错误.ranyu", "输出1。【续】\n").expect_err("续行后需要代码");
         assert!(

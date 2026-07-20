@@ -198,6 +198,15 @@ pub enum Punctuation {
     RightParen,
 }
 
+impl Punctuation {
+    const fn cannot_be_adjacent(self) -> bool {
+        matches!(
+            self,
+            Self::Comma | Self::FullStop | Self::Semicolon | Self::ArgumentSeparator
+        )
+    }
+}
+
 /// 符号形式运算符。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Operator {
@@ -643,6 +652,18 @@ impl<'source> Lexer<'source> {
     }
 
     fn push(&mut self, kind: TokenKind, start: Position) {
+        let follows_disallowed_punctuation = matches!(
+            &kind,
+            TokenKind::Punctuation(punctuation) if punctuation.cannot_be_adjacent()
+        ) && self.tokens.last().is_some_and(|token| {
+            matches!(
+                &token.kind,
+                TokenKind::Punctuation(punctuation) if punctuation.cannot_be_adjacent()
+            )
+        });
+        if follows_disallowed_punctuation {
+            self.error_from(start, "逗号、句号、顿号和分号不能连续出现");
+        }
         self.tokens.push(Token {
             kind,
             span: Span::new(start, self.position()),
@@ -935,6 +956,40 @@ mod tests {
         assert_eq!(
             diagnostics[0].to_string(),
             "错误.ranyu:1:4：源码逗号必须使用中文全角“，”"
+        );
+    }
+
+    #[test]
+    fn rejects_adjacent_sequence_punctuation_outside_atomic_tokens() {
+        for first in ["，", "。", "；", "、"] {
+            for second in ["，", "。", "；", "、"] {
+                let source = format!("输出1{first}{second}");
+                let diagnostics =
+                    lex("连续标点.ranyu", &source).expect_err("逗号、句号、顿号和分号不得连续出现");
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|diagnostic| diagnostic.message.contains("不能连续出现")),
+                    "未报告连续标点：{source}"
+                );
+            }
+        }
+
+        let separated = lex("连续标点.ranyu", "输出1； 【注释：间隔】 。")
+            .expect_err("可忽略内容不能使连续结构标点合法");
+        assert!(
+            separated
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("不能连续出现"))
+        );
+
+        assert_eq!(
+            kinds("“，。；、”‘，。；、’"),
+            vec![
+                TokenKind::StringLiteral("，。；、".to_owned()),
+                TokenKind::QuotedIdentifier("，。；、".to_owned()),
+                TokenKind::EndOfFile,
+            ]
         );
     }
 
