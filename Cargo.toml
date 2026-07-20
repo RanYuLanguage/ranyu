@@ -10,3 +10,4 @@ name = "ranyu"
 path = "src/main.rs"
 
 [dependencies]
+unicode-general-category = "1.1"
