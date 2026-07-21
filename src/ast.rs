@@ -63,6 +63,8 @@ pub struct FunctionSignature {
     pub name: Identifier,
     pub parameters: Vec<Parameter>,
     pub return_type: Option<TypeNode>,
+    /// 数组返回值的各维长度；`None` 表示返回基础值。
+    pub return_dimensions: Option<Vec<usize>>,
     pub span: Span,
 }
 
@@ -125,6 +127,20 @@ pub enum StatementKind {
         target: Identifier,
         value: Expression,
     },
+    ArrayElementAssignment {
+        array: Identifier,
+        indices: Vec<Expression>,
+        value: Expression,
+    },
+    ArrayFill {
+        array: Identifier,
+        prefix_indices: Vec<Expression>,
+        value: Expression,
+    },
+    ArrayListAssignment {
+        target: Identifier,
+        initializer: Box<ArrayInitializer>,
+    },
     Output {
         values: Vec<Expression>,
     },
@@ -165,6 +181,21 @@ pub struct VariableDeclarationKind {
     pub value_type: TypeNode,
     pub name: Identifier,
     pub initializer: Option<Expression>,
+    /// `Some` 表示数组声明，并保留长度为一的维度。
+    pub dimensions: Option<Vec<usize>>,
+    /// “每个元素都是……”声明初始化子句。
+    pub fill_initializer: Option<Expression>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArrayInitializer {
+    Flat(Vec<Expression>),
+    Group(Vec<ArrayInitializer>),
+    Arithmetic {
+        first: Box<Expression>,
+        second: Box<Expression>,
+        expected_last: Option<Box<Expression>>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -218,6 +249,10 @@ pub type Expression = Spanned<ExpressionKind>;
 pub enum ExpressionKind {
     Literal(Literal),
     Identifier(Identifier),
+    ArrayElement {
+        array: Identifier,
+        indices: Vec<Expression>,
+    },
     Unary {
         operator: UnaryOperator,
         operand: Box<Expression>,
@@ -454,6 +489,7 @@ mod tests {
                 span(10, 14),
             )],
             return_type: Some(Spanned::new(ValueType::Integer, span(15, 17))),
+            return_dimensions: None,
             span: span(0, 17),
         };
         let program = Program::new(

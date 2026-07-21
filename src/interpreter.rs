@@ -6,9 +6,9 @@ use std::fmt;
 
 use crate::{
     ast::{
-        AdjustOperator, BinaryOperator, Block, CallArgumentKind, Conditional, Expression,
-        ExpressionKind, FunctionBody, FunctionCall, Identifier, Literal, Statement, StatementKind,
-        StepOperator, StringPart, TopLevelKind, UnaryOperator, ValueType,
+        AdjustOperator, ArrayInitializer, BinaryOperator, Block, CallArgumentKind, Conditional,
+        Expression, ExpressionKind, FunctionBody, FunctionCall, Identifier, Literal, Statement,
+        StatementKind, StepOperator, StringPart, TopLevelKind, UnaryOperator, ValueType,
     },
     diagnostic::{Diagnostic, Span},
     semantic::{CheckedProgram, FunctionId},
@@ -30,6 +30,14 @@ pub enum Value {
     String(String),
     Boolean(bool),
     FunctionReference(FunctionId),
+    Array(ArrayValue),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrayValue {
+    pub element_type: ValueType,
+    pub dimensions: Vec<usize>,
+    pub elements: Vec<Value>,
 }
 
 impl fmt::Display for Value {
@@ -42,6 +50,7 @@ impl fmt::Display for Value {
             Self::Boolean(true) => formatter.write_str("真"),
             Self::Boolean(false) => formatter.write_str("假"),
             Self::FunctionReference(id) => write!(formatter, "<函数#{}>", id.0),
+            Self::Array(_) => formatter.write_str("<数组>"),
         }
     }
 }
@@ -142,7 +151,29 @@ impl<'program> Interpreter<'program> {
         match &statement.kind {
             StatementKind::VariableDeclaration { declarations } => {
                 for declaration in declarations {
-                    let value = if let Some(initializer) = &declaration.kind.initializer {
+                    let value = if let Some(dimensions) = &declaration.kind.dimensions {
+                        let fill = if let Some(initializer) = &declaration.kind.fill_initializer {
+                            let value = self.evaluate(initializer)?;
+                            self.coerce_value(
+                                declaration.kind.value_type.kind,
+                                value,
+                                initializer.span,
+                            )?
+                        } else {
+                            default_value(declaration.kind.value_type.kind)
+                        };
+                        let count = dimensions
+                            .iter()
+                            .try_fold(1usize, |total, length| total.checked_mul(*length))
+                            .ok_or_else(|| {
+                                self.runtime_error(declaration.span, "数组元素总数溢出")
+                            })?;
+                        Value::Array(ArrayValue {
+                            element_type: declaration.kind.value_type.kind,
+                            dimensions: dimensions.clone(),
+                            elements: vec![fill; count],
+                        })
+                    } else if let Some(initializer) = &declaration.kind.initializer {
                         let value = self.evaluate(initializer)?;
                         self.coerce_value(
                             declaration.kind.value_type.kind,
@@ -182,6 +213,43 @@ impl<'program> Interpreter<'program> {
             StatementKind::Assignment { target, value } => {
                 let value = self.evaluate(value)?;
                 self.assign(target, value)?;
+                Ok(Flow::Next)
+            }
+            StatementKind::ArrayElementAssignment {
+                array,
+                indices,
+                value,
+            } => {
+                let indices = self.evaluate_indices(indices)?;
+                let value = self.evaluate(value)?;
+                self.assign_array_element(array, &indices, value)?;
+                Ok(Flow::Next)
+            }
+            StatementKind::ArrayFill {
+                array,
+                prefix_indices,
+                value,
+            } => {
+                let indices = self.evaluate_indices(prefix_indices)?;
+                let value = self.evaluate(value)?;
+                self.fill_array(array, &indices, value)?;
+                Ok(Flow::Next)
+            }
+            StatementKind::ArrayListAssignment {
+                target,
+                initializer,
+            } => {
+                let current = self.read(target)?;
+                let Value::Array(array) = current else {
+                    return Err(self.runtime_error(target.span, "整体数组赋值目标不是数组"));
+                };
+                let elements = self.evaluate_array_initializer(
+                    initializer,
+                    &array.dimensions,
+                    array.element_type,
+                    target.span,
+                )?;
+                self.assign(target, Value::Array(ArrayValue { elements, ..array }))?;
                 Ok(Flow::Next)
             }
             StatementKind::Output { values } => {
@@ -350,6 +418,10 @@ impl<'program> Interpreter<'program> {
         match &expression.kind {
             ExpressionKind::Literal(literal) => self.evaluate_literal(literal, expression.span),
             ExpressionKind::Identifier(identifier) => self.read(identifier),
+            ExpressionKind::ArrayElement { array, indices } => {
+                let indices = self.evaluate_indices(indices)?;
+                self.read_array_part(array, &indices)
+            }
             ExpressionKind::Unary { operator, operand } => {
                 if *operator == UnaryOperator::Negative
                     && let ExpressionKind::Literal(Literal::Integer(value)) = &operand.kind
@@ -561,6 +633,216 @@ impl<'program> Interpreter<'program> {
         }
     }
 
+    fn evaluate_indices(&mut self, indices: &[Expression]) -> RuntimeResult<Vec<usize>> {
+        let mut result = Vec::with_capacity(indices.len());
+        for index in indices {
+            let value = self.evaluate(index)?;
+            let integer = match value {
+                Value::Integer(value) => i64::from(value),
+                _ => return Err(self.runtime_error(index.span, "数组下标必须是整数")),
+            };
+            let one_based = usize::try_from(integer)
+                .map_err(|_| self.runtime_error(index.span, "数组下标必须大于0"))?;
+            if one_based == 0 {
+                return Err(self.runtime_error(index.span, "数组下标必须大于0"));
+            }
+            result.push(one_based);
+        }
+        Ok(result)
+    }
+
+    fn read_array_part(&self, identifier: &Identifier, indices: &[usize]) -> RuntimeResult<Value> {
+        let value = self.read(identifier)?;
+        let Value::Array(array) = value else {
+            return Err(self.runtime_error(identifier.span, "下标访问目标不是数组"));
+        };
+        let (offset, block, remaining) = array_region(&array, indices)
+            .map_err(|message| self.runtime_error(identifier.span, message))?;
+        if remaining.is_empty() {
+            Ok(array.elements[offset].clone())
+        } else {
+            Ok(Value::Array(ArrayValue {
+                element_type: array.element_type,
+                dimensions: remaining,
+                elements: array.elements[offset..offset + block].to_vec(),
+            }))
+        }
+    }
+
+    fn assign_array_element(
+        &mut self,
+        identifier: &Identifier,
+        indices: &[usize],
+        value: Value,
+    ) -> RuntimeResult<()> {
+        let current = self.read(identifier)?;
+        let Value::Array(array) = current else {
+            return Err(self.runtime_error(identifier.span, "赋值目标不是数组"));
+        };
+        let (offset, _, remaining) = array_region(&array, indices)
+            .map_err(|message| self.runtime_error(identifier.span, message))?;
+        if !remaining.is_empty() {
+            return Err(self.runtime_error(identifier.span, "普通元素赋值必须提供完整下标"));
+        }
+        let value = self.coerce_value(array.element_type, value, identifier.span)?;
+        let variable = self.writable_variable_mut(identifier)?;
+        let Value::Array(target) = &mut variable.value else {
+            unreachable!()
+        };
+        target.elements[offset] = value;
+        Ok(())
+    }
+
+    fn fill_array(
+        &mut self,
+        identifier: &Identifier,
+        indices: &[usize],
+        value: Value,
+    ) -> RuntimeResult<()> {
+        let current = self.read(identifier)?;
+        let Value::Array(array) = current else {
+            return Err(self.runtime_error(identifier.span, "填充目标不是数组"));
+        };
+        let (offset, block, remaining) = array_region(&array, indices)
+            .map_err(|message| self.runtime_error(identifier.span, message))?;
+        if remaining.is_empty() {
+            return Err(self.runtime_error(identifier.span, "“每个元素”目标必须是数组或子数组"));
+        }
+        let value = self.coerce_value(array.element_type, value, identifier.span)?;
+        let variable = self.writable_variable_mut(identifier)?;
+        let Value::Array(target) = &mut variable.value else {
+            unreachable!()
+        };
+        target.elements[offset..offset + block].fill(value);
+        Ok(())
+    }
+
+    fn writable_variable_mut(&mut self, identifier: &Identifier) -> RuntimeResult<&mut Variable> {
+        let name = identifier.kind.name();
+        let local = self
+            .frames
+            .last()
+            .is_some_and(|frame| frame.locals.contains_key(name));
+        let external = self
+            .frames
+            .last()
+            .is_some_and(|frame| frame.externals.contains(name));
+        if local {
+            return Ok(self
+                .frames
+                .last_mut()
+                .and_then(|frame| frame.locals.get_mut(name))
+                .expect("已确认局部变量存在"));
+        }
+        if (self.frames.is_empty() || external) && self.globals.contains_key(name) {
+            return Ok(self.globals.get_mut(name).expect("已确认全局变量存在"));
+        }
+        let diagnostic = Diagnostic::error(
+            self.checked.file.clone(),
+            format!("变量“{name}”不可写或在运行时不存在"),
+            identifier.span,
+        );
+        Err(diagnostic)
+    }
+
+    fn evaluate_array_initializer(
+        &mut self,
+        initializer: &ArrayInitializer,
+        dimensions: &[usize],
+        element_type: ValueType,
+        span: Span,
+    ) -> RuntimeResult<Vec<Value>> {
+        match initializer {
+            ArrayInitializer::Flat(values) => {
+                let expected = dimensions.iter().product::<usize>();
+                if values.len() != expected {
+                    return Err(self.runtime_error(
+                        span,
+                        format!("数组需要{expected}个元素，但提供了{}个", values.len()),
+                    ));
+                }
+                let mut result = Vec::with_capacity(expected);
+                for expression in values {
+                    let value = self.evaluate(expression)?;
+                    result.push(self.coerce_value(element_type, value, expression.span)?);
+                }
+                Ok(result)
+            }
+            ArrayInitializer::Group(groups) => {
+                let Some((&length, rest)) = dimensions.split_first() else {
+                    return Err(self.runtime_error(span, "分组初始化层数超过数组维数"));
+                };
+                if groups.len() != length {
+                    return Err(self.runtime_error(
+                        span,
+                        format!("当前维需要{length}个分组，但提供了{}个", groups.len()),
+                    ));
+                }
+                let mut result = Vec::new();
+                for group in groups {
+                    result.extend(self.evaluate_array_initializer(
+                        group,
+                        rest,
+                        element_type,
+                        span,
+                    )?);
+                }
+                Ok(result)
+            }
+            ArrayInitializer::Arithmetic {
+                first,
+                second,
+                expected_last,
+            } => {
+                let count = dimensions.iter().product::<usize>();
+                let first_value = self.evaluate(first)?;
+                let second_value = self.evaluate(second)?;
+                let a = integer_value(&first_value)
+                    .ok_or_else(|| self.runtime_error(first.span, "等差数列边界值必须是整数"))?;
+                let b = integer_value(&second_value)
+                    .ok_or_else(|| self.runtime_error(second.span, "等差数列边界值必须是整数"))?;
+                let difference = b
+                    .checked_sub(a)
+                    .ok_or_else(|| self.runtime_error(span, "等差数列公差溢出"))?;
+                let mut result = Vec::with_capacity(count);
+                for index in 0..count {
+                    let value = a
+                        .checked_add(
+                            difference
+                                .checked_mul(index as i64)
+                                .ok_or_else(|| self.runtime_error(span, "等差数列生成时溢出"))?,
+                        )
+                        .ok_or_else(|| self.runtime_error(span, "等差数列生成时溢出"))?;
+                    result.push(match element_type {
+                        ValueType::Integer => Value::Integer(
+                            i32::try_from(value)
+                                .map_err(|_| self.runtime_error(span, "等差数列超出整数范围"))?,
+                        ),
+                        ValueType::LongInteger => Value::LongInteger(value),
+                        _ => {
+                            return Err(
+                                self.runtime_error(span, "等差数列省略号只支持整数或长整数数组")
+                            );
+                        }
+                    });
+                }
+                if let Some(expected) = expected_last {
+                    let actual = integer_value(&self.evaluate(expected)?)
+                        .ok_or_else(|| self.runtime_error(expected.span, "预期末项必须是整数"))?;
+                    let generated =
+                        integer_value(result.last().expect("数组长度大于0")).expect("生成的是整数");
+                    if actual != generated {
+                        return Err(self.runtime_error(
+                            expected.span,
+                            format!("等差数列末项应为{generated}，但指定为{actual}"),
+                        ));
+                    }
+                }
+                Ok(result)
+            }
+        }
+    }
+
     fn read(&self, identifier: &Identifier) -> RuntimeResult<Value> {
         let name = identifier.kind.name();
         if let Some(frame) = self.frames.last()
@@ -584,7 +866,13 @@ impl<'program> Interpreter<'program> {
             .and_then(|frame| frame.locals.get(name))
             .map(|variable| variable.declared_type)
         {
-            let value = self.coerce_value(declared_type, value, identifier.span)?;
+            let current = self
+                .frames
+                .last()
+                .and_then(|frame| frame.locals.get(name))
+                .map(|variable| variable.value.clone())
+                .expect("已确认变量存在");
+            let value = self.coerce_assignment(declared_type, &current, value, identifier.span)?;
             if let Some(variable) = self
                 .frames
                 .last_mut()
@@ -602,7 +890,12 @@ impl<'program> Interpreter<'program> {
                 .get(name)
                 .map(|variable| variable.declared_type)
         {
-            let value = self.coerce_value(declared_type, value, identifier.span)?;
+            let current = self
+                .globals
+                .get(name)
+                .map(|variable| variable.value.clone())
+                .expect("已确认变量存在");
+            let value = self.coerce_assignment(declared_type, &current, value, identifier.span)?;
             if let Some(variable) = self.globals.get_mut(name) {
                 variable.value = value;
                 return Ok(());
@@ -613,7 +906,12 @@ impl<'program> Interpreter<'program> {
                 .get(name)
                 .map(|variable| variable.declared_type)
         {
-            let value = self.coerce_value(declared_type, value, identifier.span)?;
+            let current = self
+                .globals
+                .get(name)
+                .map(|variable| variable.value.clone())
+                .expect("已确认变量存在");
+            let value = self.coerce_assignment(declared_type, &current, value, identifier.span)?;
             if let Some(variable) = self.globals.get_mut(name) {
                 variable.value = value;
                 return Ok(());
@@ -644,6 +942,27 @@ impl<'program> Interpreter<'program> {
         }
     }
 
+    fn coerce_assignment(
+        &self,
+        expected: ValueType,
+        current: &Value,
+        value: Value,
+        span: Span,
+    ) -> RuntimeResult<Value> {
+        if let Value::Array(array) = current {
+            if matches!(value, Value::Array(_)) {
+                return Ok(value);
+            }
+            if array.elements.len() == 1 {
+                let element = self.coerce_value(expected, value, span)?;
+                let mut result = array.clone();
+                result.elements[0] = element;
+                return Ok(Value::Array(result));
+            }
+        }
+        self.coerce_value(expected, value, span)
+    }
+
     fn runtime_error(&self, span: Span, message: impl Into<String>) -> Diagnostic {
         Diagnostic::error(self.checked.file.clone(), message, span)
     }
@@ -659,6 +978,43 @@ fn default_value(value_type: ValueType) -> Value {
         ValueType::String => Value::String(String::new()),
         ValueType::Boolean => Value::Boolean(false),
     }
+}
+
+fn integer_value(value: &Value) -> Option<i64> {
+    match value {
+        Value::Integer(value) => Some(i64::from(*value)),
+        Value::LongInteger(value) => Some(*value),
+        _ => None,
+    }
+}
+
+fn array_region(
+    array: &ArrayValue,
+    indices: &[usize],
+) -> Result<(usize, usize, Vec<usize>), String> {
+    if indices.len() > array.dimensions.len() {
+        return Err(format!(
+            "数组是{}维，但提供了{}个下标",
+            array.dimensions.len(),
+            indices.len()
+        ));
+    }
+    let mut prefix = 0usize;
+    for (axis, (&index, &length)) in indices.iter().zip(&array.dimensions).enumerate() {
+        if index == 0 || index > length {
+            return Err(format!(
+                "第{}维下标{index}越界，合法范围为1至{length}",
+                axis + 1
+            ));
+        }
+        prefix = prefix
+            .checked_mul(length)
+            .and_then(|value| value.checked_add(index - 1))
+            .ok_or_else(|| "数组偏移量溢出".to_owned())?;
+    }
+    let remaining = array.dimensions[indices.len()..].to_vec();
+    let block = remaining.iter().product::<usize>();
+    Ok((prefix * block, block, remaining))
 }
 
 fn parse_integer_literal(value: &str, negative: bool) -> Option<Value> {
@@ -723,6 +1079,65 @@ mod tests {
     fn run_ok(source: &str) -> super::ExecutionResult {
         run("执行测试.ranyu", source)
             .unwrap_or_else(|diagnostics| panic!("程序应成功执行：{diagnostics:#?}"))
+    }
+
+    #[test]
+    fn initializes_indexes_fills_and_copies_arrays() {
+        let result = run_ok(
+            "定义长度为2、3的2维整数数组A。\n\
+             令A等于（（1、2、3）、（4、5、6））。\n\
+             定义长度为2、3的2维整数数组B，每个元素都是0。\n\
+             令B等于A。\n\
+             令B中下标为（1）的每个元素都等于9。\n\
+             输出A中下标为（1，2）的元素、B中下标为(1,2)的元素、B中下标为（2，3）的元素。\n",
+        );
+        assert_eq!(result.output, "296");
+    }
+
+    #[test]
+    fn generates_integer_arithmetic_array_initializers() {
+        let result = run_ok(
+            "定义长度为5的整数数组A。\n\
+             令A等于1、3、……、9。\n\
+             输出A中下标为（1）的元素、A中下标为（5）的元素。\n",
+        );
+        assert_eq!(result.output, "19");
+    }
+
+    #[test]
+    fn returns_and_saves_copied_subarrays() {
+        let result = run_ok(
+            "定义函数取行，返回长度为3的整数数组类型。定义长度为2、3的2维整数数组M，令M等于1、2、3、4、5、6，返回M中下标为（2）的元素。\n\
+             定义长度为3的整数数组R。\n\
+             调用函数取行，赋值给R。\n\
+             输出R中下标为（1）的元素、R中下标为（3）的元素。\n",
+        );
+        assert_eq!(result.output, "46");
+    }
+
+    #[test]
+    fn rejects_mismatched_array_copy_and_non_integer_ellipsis() {
+        let mismatched = run(
+            "执行测试.ranyu",
+            "定义长度为2的整数数组A。\n定义长度为3的整数数组B。\n令A等于B。\n",
+        )
+        .expect_err("异形数组复制应失败");
+        assert!(
+            mismatched
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("类型不兼容"))
+        );
+
+        let floating = run(
+            "执行测试.ranyu",
+            "定义长度为3的浮点数数组A。\n令A等于0.0、0.5、……。\n",
+        )
+        .expect_err("浮点等差省略号应失败");
+        assert!(
+            floating
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("只支持整数或长整数数组"))
+        );
     }
 
     #[test]

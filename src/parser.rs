@@ -2,8 +2,8 @@
 
 use crate::{
     ast::{
-        AdjustOperator, BinaryOperator, Block, CallArgument, CallArgumentKind, Conditional,
-        ConditionalBranch, Expression, ExpressionKind, FunctionBody, FunctionCall,
+        AdjustOperator, ArrayInitializer, BinaryOperator, Block, CallArgument, CallArgumentKind,
+        Conditional, ConditionalBranch, Expression, ExpressionKind, FunctionBody, FunctionCall,
         FunctionSignature, Identifier, IdentifierKind, Literal, Parameter, ParameterKind, Program,
         Spanned, Statement, StatementKind, StepOperator, StringLiteral, StringPart, TopLevel,
         TopLevelKind, TypeNode, UnaryOperator, ValueType, VariableDeclaration,
@@ -128,6 +128,7 @@ impl<'tokens> Parser<'tokens> {
         let name = self.parse_identifier("“定义函数”后需要函数名")?;
         let mut parameters = Vec::new();
         let mut return_type = None;
+        let mut return_dimensions = None;
 
         if self.consume_punctuation(Punctuation::Comma) {
             if self.consume_keyword(Keyword::ArgumentsAre) {
@@ -137,10 +138,14 @@ impl<'tokens> Parser<'tokens> {
                 }
                 if self.consume_punctuation(Punctuation::Comma) {
                     self.expect_keyword(Keyword::Return, "函数参数后只允许“返回……类型”子句")?;
-                    return_type = Some(self.parse_return_type()?);
+                    let (ty, dimensions) = self.parse_return_type()?;
+                    return_type = Some(ty);
+                    return_dimensions = dimensions;
                 }
             } else if self.consume_keyword(Keyword::Return) {
-                return_type = Some(self.parse_return_type()?);
+                let (ty, dimensions) = self.parse_return_type()?;
+                return_type = Some(ty);
+                return_dimensions = dimensions;
             } else {
                 return Err(self.error_current("函数头逗号后需要“参数为”或“返回”"));
             }
@@ -150,6 +155,7 @@ impl<'tokens> Parser<'tokens> {
             name,
             parameters,
             return_type,
+            return_dimensions,
             span: Span::new(start, self.previous_end()),
         })
     }
@@ -162,10 +168,18 @@ impl<'tokens> Parser<'tokens> {
         Ok(Spanned::new(ParameterKind { value_type, name }, span))
     }
 
-    fn parse_return_type(&mut self) -> ParseResult<TypeNode> {
+    fn parse_return_type(&mut self) -> ParseResult<(TypeNode, Option<Vec<usize>>)> {
+        let dimensions = if self.at_keyword(Keyword::LengthIs) {
+            Some(self.parse_dimensions()?)
+        } else {
+            None
+        };
         let value_type = self.parse_type("“返回”后需要返回类型")?;
+        if dimensions.is_some() {
+            self.expect_keyword(Keyword::Array, "数组返回类型需要“数组”")?;
+        }
         self.expect_keyword(Keyword::Type, "返回类型后需要“类型”")?;
-        Ok(value_type)
+        Ok((value_type, dimensions))
     }
 
     fn parse_function_body_after_header(&mut self) -> ParseResult<FunctionBody> {
@@ -352,11 +366,30 @@ impl<'tokens> Parser<'tokens> {
     }
 
     fn parse_variable_declaration_item(&mut self) -> ParseResult<VariableDeclaration> {
-        let value_type = self.parse_type("“定义”后需要变量类型")?;
+        let dimensions = if self.at_keyword(Keyword::LengthIs) {
+            Some(self.parse_dimensions()?)
+        } else {
+            None
+        };
+        let value_type = self.parse_type("“定义”后需要变量或数组的元素类型")?;
         let start = value_type.span.start;
-        self.expect_keyword(Keyword::Variable, "变量类型后需要“变量”")?;
-        let name = self.parse_identifier("“变量”后需要变量名")?;
-        let initializer = if self.consume_keyword(Keyword::Equal) {
+        if dimensions.is_some() {
+            self.expect_keyword(Keyword::Array, "数组元素类型后需要“数组”")?;
+        } else {
+            self.expect_keyword(Keyword::Variable, "变量类型后需要“变量”")?;
+        }
+        let name = self.parse_identifier("声明后需要名称")?;
+        let initializer = if dimensions.is_none() && self.consume_keyword(Keyword::Equal) {
+            Some(self.parse_expression()?)
+        } else {
+            None
+        };
+        let fill_initializer = if dimensions.is_some()
+            && self.at_punctuation(Punctuation::Comma)
+            && self.next_is_keyword(Keyword::EveryElementIs)
+        {
+            self.advance();
+            self.advance();
             Some(self.parse_expression()?)
         } else {
             None
@@ -366,9 +399,62 @@ impl<'tokens> Parser<'tokens> {
                 value_type,
                 name,
                 initializer,
+                dimensions,
+                fill_initializer,
             },
             Span::new(start, self.previous_end()),
         ))
+    }
+
+    fn parse_dimensions(&mut self) -> ParseResult<Vec<usize>> {
+        self.expect_keyword(Keyword::LengthIs, "数组声明需要“长度为”")?;
+        let mut dimensions = vec![self.parse_positive_length()?];
+        while self.consume_punctuation(Punctuation::ArgumentSeparator) {
+            dimensions.push(self.parse_positive_length()?);
+        }
+        self.expect_keyword(Keyword::Of, "数组长度后需要“的”")?;
+        if matches!(self.current_token().kind, TokenKind::Integer(_)) {
+            let rank_token = self.advance().clone();
+            let TokenKind::Integer(rank_text) = rank_token.kind else {
+                unreachable!()
+            };
+            let rank = rank_text.parse::<usize>().map_err(|_| {
+                Diagnostic::error(self.file.clone(), "数组维数过大", rank_token.span)
+            })?;
+            self.expect_keyword(Keyword::Dimension, "数组维数后需要“维”")?;
+            if rank != dimensions.len() {
+                return Err(Diagnostic::error(
+                    self.file.clone(),
+                    format!("声明为{rank}维，但提供了{}个维度长度", dimensions.len()),
+                    rank_token.span,
+                ));
+            }
+        } else if dimensions.len() != 1 {
+            return Err(self.error_current("多维数组必须明确写出维数"));
+        }
+        Ok(dimensions)
+    }
+
+    fn parse_positive_length(&mut self) -> ParseResult<usize> {
+        let token = self.advance().clone();
+        let TokenKind::Integer(text) = token.kind else {
+            return Err(Diagnostic::error(
+                self.file.clone(),
+                "数组长度必须是正整数字面量",
+                token.span,
+            ));
+        };
+        let value = text
+            .parse::<usize>()
+            .map_err(|_| Diagnostic::error(self.file.clone(), "数组长度过大", token.span))?;
+        if value == 0 {
+            return Err(Diagnostic::error(
+                self.file.clone(),
+                "数组长度必须大于0",
+                token.span,
+            ));
+        }
+        Ok(value)
     }
 
     fn parse_external_variable_declaration(&mut self) -> ParseResult<StatementKind> {
@@ -383,9 +469,137 @@ impl<'tokens> Parser<'tokens> {
     fn parse_assignment(&mut self) -> ParseResult<StatementKind> {
         self.expect_keyword(Keyword::Assign, "赋值语句必须以“令”开始")?;
         let target = self.parse_identifier("“令”后需要变量名")?;
+        if self.consume_keyword(Keyword::In) {
+            if self.consume_keyword(Keyword::EveryElementAllEqual) {
+                let value = self.parse_expression()?;
+                return Ok(StatementKind::ArrayFill {
+                    array: target,
+                    prefix_indices: Vec::new(),
+                    value,
+                });
+            }
+            self.expect_keyword(Keyword::SubscriptIs, "“中”后需要“下标为”或“每个元素都等于”")?;
+            let indices = self.parse_index_group()?;
+            if self.consume_keyword(Keyword::IndexedEveryElementAllEqual) {
+                let value = self.parse_expression()?;
+                return Ok(StatementKind::ArrayFill {
+                    array: target,
+                    prefix_indices: indices,
+                    value,
+                });
+            }
+            self.expect_keyword(Keyword::ElementSuffix, "下标组后需要“的元素”")?;
+            self.expect_keyword(Keyword::Equal, "数组元素后需要“等于”")?;
+            let value = self.parse_expression()?;
+            return Ok(StatementKind::ArrayElementAssignment {
+                array: target,
+                indices,
+                value,
+            });
+        }
         self.expect_keyword(Keyword::Equal, "赋值目标后需要“等于”")?;
-        let value = self.parse_expression()?;
-        Ok(StatementKind::Assignment { target, value })
+        if self.at_punctuation(Punctuation::LeftParen) {
+            let initializer = self.parse_array_group()?;
+            return Ok(StatementKind::ArrayListAssignment {
+                target,
+                initializer: Box::new(initializer),
+            });
+        }
+        let first = self.parse_expression()?;
+        if !self.consume_punctuation(Punctuation::ArgumentSeparator) {
+            return Ok(StatementKind::Assignment {
+                target,
+                value: first,
+            });
+        }
+        let second = self.parse_expression()?;
+        let initializer = if self.at_punctuation(Punctuation::ArgumentSeparator)
+            && matches!(
+                self.next_token().kind,
+                TokenKind::Punctuation(Punctuation::Ellipsis)
+            ) {
+            self.advance();
+            self.advance();
+            let expected_last = if self.consume_punctuation(Punctuation::ArgumentSeparator) {
+                Some(self.parse_expression()?)
+            } else {
+                None
+            };
+            ArrayInitializer::Arithmetic {
+                first: Box::new(first),
+                second: Box::new(second),
+                expected_last: expected_last.map(Box::new),
+            }
+        } else {
+            let mut values = vec![first, second];
+            while self.consume_punctuation(Punctuation::ArgumentSeparator) {
+                values.push(self.parse_expression()?);
+            }
+            ArrayInitializer::Flat(values)
+        };
+        Ok(StatementKind::ArrayListAssignment {
+            target,
+            initializer: Box::new(initializer),
+        })
+    }
+
+    fn parse_array_group(&mut self) -> ParseResult<ArrayInitializer> {
+        self.expect_punctuation(Punctuation::LeftParen, "分组初始化需要左括号")?;
+        if self.at_punctuation(Punctuation::LeftParen) {
+            let mut groups = vec![self.parse_array_group()?];
+            while self.consume_punctuation(Punctuation::ArgumentSeparator) {
+                groups.push(self.parse_array_group()?);
+            }
+            self.expect_punctuation(Punctuation::RightParen, "分组初始化缺少右括号")?;
+            return Ok(ArrayInitializer::Group(groups));
+        }
+        let first = self.parse_expression()?;
+        if !self.consume_punctuation(Punctuation::ArgumentSeparator) {
+            self.expect_punctuation(Punctuation::RightParen, "分组初始化缺少右括号")?;
+            return Ok(ArrayInitializer::Flat(vec![first]));
+        }
+        let second = self.parse_expression()?;
+        let result = if self.at_punctuation(Punctuation::ArgumentSeparator)
+            && matches!(
+                self.next_token().kind,
+                TokenKind::Punctuation(Punctuation::Ellipsis)
+            ) {
+            self.advance();
+            self.advance();
+            let expected_last = if self.consume_punctuation(Punctuation::ArgumentSeparator) {
+                Some(self.parse_expression()?)
+            } else {
+                None
+            };
+            ArrayInitializer::Arithmetic {
+                first: Box::new(first),
+                second: Box::new(second),
+                expected_last: expected_last.map(Box::new),
+            }
+        } else {
+            let mut values = vec![first, second];
+            while self.consume_punctuation(Punctuation::ArgumentSeparator) {
+                values.push(self.parse_expression()?);
+            }
+            ArrayInitializer::Flat(values)
+        };
+        self.expect_punctuation(Punctuation::RightParen, "分组初始化缺少右括号")?;
+        Ok(result)
+    }
+
+    fn parse_index_group(&mut self) -> ParseResult<Vec<Expression>> {
+        self.expect_punctuation(Punctuation::LeftParen, "“下标为”后需要括号")?;
+        if self.at_punctuation(Punctuation::RightParen) {
+            return Err(self.error_current("数组下标不能为空"));
+        }
+        let mut indices = vec![self.parse_expression()?];
+        while self.consume_punctuation(Punctuation::Comma)
+            || self.consume_punctuation(Punctuation::AsciiComma)
+        {
+            indices.push(self.parse_expression()?);
+        }
+        self.expect_punctuation(Punctuation::RightParen, "数组下标缺少右括号")?;
+        Ok(indices)
     }
 
     fn parse_output(&mut self) -> ParseResult<StatementKind> {
@@ -683,6 +897,19 @@ impl<'tokens> Parser<'tokens> {
         }
         if self.at_identifier() {
             let identifier = self.parse_identifier("表达式需要标识符")?;
+            let start = identifier.span.start;
+            if self.consume_keyword(Keyword::In) {
+                self.expect_keyword(Keyword::SubscriptIs, "数组名后的“中”需要“下标为”")?;
+                let indices = self.parse_index_group()?;
+                self.expect_keyword(Keyword::ElementSuffix, "数组下标后需要“的元素”")?;
+                return Ok(Spanned::new(
+                    ExpressionKind::ArrayElement {
+                        array: identifier,
+                        indices,
+                    },
+                    Span::new(start, self.previous_end()),
+                ));
+            }
             let span = identifier.span;
             return Ok(Spanned::new(ExpressionKind::Identifier(identifier), span));
         }

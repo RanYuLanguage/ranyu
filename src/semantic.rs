@@ -52,15 +52,28 @@ pub fn analyze(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct VariableInfo {
     value_type: ValueType,
+    dimensions: Vec<usize>,
+}
+
+impl VariableInfo {
+    fn scalar(value_type: ValueType) -> Self {
+        Self {
+            value_type,
+            dimensions: Vec::new(),
+        }
+    }
+    fn is_scalar(&self) -> bool {
+        self.dimensions.is_empty()
+    }
 }
 
 struct Scope {
     locals: HashMap<String, VariableInfo>,
     externals: HashSet<String>,
-    return_type: Option<ValueType>,
+    return_type: Option<VariableInfo>,
     in_named_function: bool,
     loop_depth: usize,
 }
@@ -76,7 +89,7 @@ impl Scope {
         }
     }
 
-    fn function(return_type: Option<ValueType>) -> Self {
+    fn function(return_type: Option<VariableInfo>) -> Self {
         Self {
             locals: HashMap::new(),
             externals: HashSet::new(),
@@ -205,13 +218,17 @@ impl Analyzer {
         signature: &FunctionSignature,
         body: &FunctionBody,
     ) {
-        let return_type = signature.return_type.as_ref().map(|node| node.kind);
-        let mut scope = Scope::function(return_type);
+        let return_type = signature.return_type.as_ref().map(|node| VariableInfo {
+            value_type: node.kind,
+            dimensions: signature.return_dimensions.clone().unwrap_or_default(),
+        });
+        let mut scope = Scope::function(return_type.clone());
         for parameter in &signature.parameters {
             scope.locals.insert(
                 parameter.kind.name.kind.name().to_owned(),
                 VariableInfo {
                     value_type: parameter.kind.value_type.kind,
+                    dimensions: Vec::new(),
                 },
             );
         }
@@ -260,10 +277,20 @@ impl Analyzer {
                         && let Some(actual) = self.check_expression(initializer, scope)
                     {
                         self.require_assignable(
-                            declaration.kind.value_type.kind,
-                            actual,
+                            &VariableInfo::scalar(declaration.kind.value_type.kind),
+                            &actual,
                             initializer.span,
                             "变量初始值",
+                        );
+                    }
+                    if let Some(initializer) = &declaration.kind.fill_initializer
+                        && let Some(actual) = self.check_expression(initializer, scope)
+                    {
+                        self.require_assignable(
+                            &VariableInfo::scalar(declaration.kind.value_type.kind),
+                            &actual,
+                            initializer.span,
+                            "数组统一初始值",
                         );
                     }
                     if !already_declared {
@@ -276,6 +303,7 @@ impl Analyzer {
                             variable_name,
                             VariableInfo {
                                 value_type: declaration.kind.value_type.kind,
+                                dimensions: declaration.kind.dimensions.clone().unwrap_or_default(),
                             },
                         );
                     }
@@ -321,12 +349,81 @@ impl Analyzer {
                 let expected = self.resolve_writable(target, scope);
                 let actual = self.check_expression(value, scope);
                 if let (Some(expected), Some(actual)) = (expected, actual) {
-                    self.require_assignable(expected, actual, value.span, "赋值");
+                    if !expected.is_scalar()
+                        && actual.is_scalar()
+                        && expected.dimensions.iter().product::<usize>() == 1
+                    {
+                        self.require_assignable(
+                            &VariableInfo::scalar(expected.value_type),
+                            &actual,
+                            value.span,
+                            "单元素数组赋值",
+                        );
+                    } else {
+                        self.require_assignable(&expected, &actual, value.span, "赋值");
+                    }
+                }
+            }
+            StatementKind::ArrayElementAssignment {
+                array,
+                indices,
+                value,
+            } => {
+                let target = self.check_array_access(array, indices, scope, true);
+                let actual = self.check_expression(value, scope);
+                if let (Some(target), Some(actual)) = (target, actual) {
+                    if !target.is_scalar() {
+                        self.error(array.span, "普通元素赋值必须提供完整下标");
+                    } else {
+                        self.require_assignable(&target, &actual, value.span, "数组元素赋值");
+                    }
+                }
+            }
+            StatementKind::ArrayFill {
+                array,
+                prefix_indices,
+                value,
+            } => {
+                let target = if prefix_indices.is_empty() {
+                    self.resolve_writable(array, scope)
+                } else {
+                    self.check_array_access(array, prefix_indices, scope, true)
+                };
+                let actual = self.check_expression(value, scope);
+                if let (Some(target), Some(actual)) = (target, actual) {
+                    if target.is_scalar() {
+                        self.error(array.span, "“每个元素”目标必须是数组或子数组");
+                    } else {
+                        self.require_assignable(
+                            &VariableInfo::scalar(target.value_type),
+                            &actual,
+                            value.span,
+                            "数组填充值",
+                        );
+                    }
+                }
+            }
+            StatementKind::ArrayListAssignment {
+                target,
+                initializer,
+            } => {
+                let expected = self.resolve_writable(target, scope);
+                if let Some(expected) = expected {
+                    if expected.is_scalar() {
+                        self.error(target.span, "列表和分组赋值的目标必须是数组");
+                    } else {
+                        self.check_array_initializer(initializer, &expected, scope, target.span);
+                    }
                 }
             }
             StatementKind::Output { values } => {
                 for value in values {
-                    self.check_expression(value, scope);
+                    if self
+                        .check_expression(value, scope)
+                        .is_some_and(|info| !info.is_scalar())
+                    {
+                        self.error(value.span, "普通输出不能直接输出数组或子数组");
+                    }
                 }
             }
             StatementKind::Expression(value) => {
@@ -334,7 +431,7 @@ impl Analyzer {
             }
             StatementKind::Step { target, .. } => {
                 if let Some(value_type) = self.resolve_writable(target, scope)
-                    && !is_numeric(value_type)
+                    && (!value_type.is_scalar() || !is_numeric(value_type.value_type))
                 {
                     self.error(target.span, "自增和自减只能用于数值变量");
                 }
@@ -342,18 +439,18 @@ impl Analyzer {
             StatementKind::Adjust { target, value, .. } => {
                 let target_type = self.resolve_writable(target, scope);
                 let value_type = self.check_expression(value, scope);
-                if let Some(target_type) = target_type
-                    && !is_numeric(target_type)
+                if let Some(ref target_type) = target_type
+                    && (!target_type.is_scalar() || !is_numeric(target_type.value_type))
                 {
                     self.error(target.span, "增加和减少只能用于数值变量");
                 }
-                if let Some(value_type) = value_type
-                    && !is_numeric(value_type)
+                if let Some(ref value_type) = value_type
+                    && (!value_type.is_scalar() || !is_numeric(value_type.value_type))
                 {
                     self.error(value.span, "增加和减少的值必须是数值");
                 }
                 if let (Some(target_type), Some(value_type)) = (target_type, value_type) {
-                    self.require_assignable(target_type, value_type, value.span, "增减操作");
+                    self.require_assignable(&target_type, &value_type, value.span, "增减操作");
                 }
             }
             StatementKind::Break | StatementKind::Continue => {
@@ -366,9 +463,9 @@ impl Analyzer {
                 let actual = self.check_expression(value, scope);
                 if !scope.in_named_function {
                     self.error(statement.span, "“返回”只能出现在命名函数体内");
-                } else if let Some(expected) = scope.return_type {
+                } else if let Some(expected) = scope.return_type.clone() {
                     if let Some(actual) = actual {
-                        self.require_assignable(expected, actual, value.span, "返回值");
+                        self.require_assignable(&expected, &actual, value.span, "返回值");
                     }
                 } else {
                     self.error(statement.span, "未声明返回类型的函数不能返回值");
@@ -377,7 +474,7 @@ impl Analyzer {
             StatementKind::EndProgram { exit_code } => {
                 if let Some(exit_code) = exit_code
                     && let Some(value_type) = self.check_expression(exit_code, scope)
-                    && value_type != ValueType::Integer
+                    && (!value_type.is_scalar() || value_type.value_type != ValueType::Integer)
                 {
                     self.error(exit_code.span, "程序退出码必须是整数");
                 }
@@ -411,7 +508,7 @@ impl Analyzer {
 
     fn require_boolean(&mut self, expression: &Expression, scope: &mut Scope, context: &str) {
         if let Some(value_type) = self.check_expression(expression, scope)
-            && value_type != ValueType::Boolean
+            && (!value_type.is_scalar() || value_type.value_type != ValueType::Boolean)
         {
             self.error(expression.span, format!("{context}必须是布尔值"));
         }
@@ -462,8 +559,8 @@ impl Analyzer {
             };
             if let Some(actual) = actual {
                 self.require_assignable(
-                    parameter.kind.value_type.kind,
-                    actual,
+                    &VariableInfo::scalar(parameter.kind.value_type.kind),
+                    &actual,
                     argument.span,
                     "函数实参",
                 );
@@ -477,8 +574,11 @@ impl Analyzer {
             (Some(return_type), Some(destination)) => {
                 if let Some(destination_type) = self.resolve_writable(destination, scope) {
                     self.require_assignable(
-                        destination_type,
-                        return_type.kind,
+                        &destination_type,
+                        &VariableInfo {
+                            value_type: return_type.kind,
+                            dimensions: signature.return_dimensions.clone().unwrap_or_default(),
+                        },
                         destination.span,
                         "函数返回值",
                     );
@@ -492,30 +592,35 @@ impl Analyzer {
         &mut self,
         expression: &Expression,
         scope: &mut Scope,
-    ) -> Option<ValueType> {
+    ) -> Option<VariableInfo> {
         match &expression.kind {
             ExpressionKind::Literal(literal) => self.check_literal(literal, expression.span, scope),
             ExpressionKind::Identifier(identifier) => self.resolve_read(identifier, scope),
+            ExpressionKind::ArrayElement { array, indices } => {
+                self.check_array_access(array, indices, scope, false)
+            }
             ExpressionKind::Unary { operator, operand } => {
                 if *operator == UnaryOperator::Negative
                     && let ExpressionKind::Literal(Literal::Integer(value)) = &operand.kind
                 {
                     if let Some(value_type) = integer_literal_type(value, true) {
-                        return Some(value_type);
+                        return Some(VariableInfo::scalar(value_type));
                     }
                     self.error(expression.span, "负整数字面量超出长整数范围");
-                    return Some(ValueType::LongInteger);
+                    return Some(VariableInfo::scalar(ValueType::LongInteger));
                 }
                 let operand_type = self.check_expression(operand, scope)?;
                 match operator {
                     UnaryOperator::Not => {
-                        if operand_type != ValueType::Boolean {
+                        if !operand_type.is_scalar()
+                            || operand_type.value_type != ValueType::Boolean
+                        {
                             self.error(operand.span, "“非”只能用于布尔值");
                         }
-                        Some(ValueType::Boolean)
+                        Some(VariableInfo::scalar(ValueType::Boolean))
                     }
                     UnaryOperator::Positive | UnaryOperator::Negative => {
-                        if !is_numeric(operand_type) {
+                        if !operand_type.is_scalar() || !is_numeric(operand_type.value_type) {
                             self.error(operand.span, "正负号只能用于数值");
                         }
                         Some(operand_type)
@@ -537,51 +642,74 @@ impl Analyzer {
     fn check_binary(
         &mut self,
         operator: BinaryOperator,
-        left: ValueType,
-        right: ValueType,
+        left: VariableInfo,
+        right: VariableInfo,
         span: Span,
-    ) -> Option<ValueType> {
+    ) -> Option<VariableInfo> {
         use BinaryOperator::{
             Add, And, Divide, Equal, Greater, GreaterEqual, Less, LessEqual, Multiply, NotEqual,
             Or, Remainder, Subtract,
         };
         match operator {
             Or | And => {
-                if left != ValueType::Boolean || right != ValueType::Boolean {
+                if !left.is_scalar()
+                    || !right.is_scalar()
+                    || left.value_type != ValueType::Boolean
+                    || right.value_type != ValueType::Boolean
+                {
                     self.error(span, "逻辑运算两侧必须是布尔值");
                 }
-                Some(ValueType::Boolean)
+                Some(VariableInfo::scalar(ValueType::Boolean))
             }
             Equal | NotEqual => {
-                if !types_compatible(left, right) {
+                if !left.is_scalar()
+                    || !right.is_scalar()
+                    || !types_compatible(left.value_type, right.value_type)
+                {
                     self.error(span, "相等比较两侧类型不兼容");
                 }
-                Some(ValueType::Boolean)
+                Some(VariableInfo::scalar(ValueType::Boolean))
             }
             Greater | Less | GreaterEqual | LessEqual => {
-                if !is_numeric(left) || !is_numeric(right) {
+                if !left.is_scalar()
+                    || !right.is_scalar()
+                    || !is_numeric(left.value_type)
+                    || !is_numeric(right.value_type)
+                {
                     self.error(span, "大小比较两侧必须是数值");
                 }
-                Some(ValueType::Boolean)
+                Some(VariableInfo::scalar(ValueType::Boolean))
             }
             Add | Subtract | Multiply | Divide | Remainder => {
-                if !is_numeric(left) || !is_numeric(right) {
+                if !left.is_scalar()
+                    || !right.is_scalar()
+                    || !is_numeric(left.value_type)
+                    || !is_numeric(right.value_type)
+                {
                     self.error(span, "算术运算两侧必须是数值");
                     return None;
                 }
-                Some(promoted_numeric_type(left, right))
+                Some(VariableInfo::scalar(promoted_numeric_type(
+                    left.value_type,
+                    right.value_type,
+                )))
             }
         }
     }
 
-    fn check_literal(&mut self, literal: &Literal, span: Span, scope: &Scope) -> Option<ValueType> {
+    fn check_literal(
+        &mut self,
+        literal: &Literal,
+        span: Span,
+        scope: &Scope,
+    ) -> Option<VariableInfo> {
         match literal {
             Literal::Integer(value) => {
                 if let Some(value_type) = integer_literal_type(value, false) {
-                    Some(value_type)
+                    Some(VariableInfo::scalar(value_type))
                 } else {
                     self.error(span, "整数字面量超出长整数范围");
-                    Some(ValueType::LongInteger)
+                    Some(VariableInfo::scalar(ValueType::LongInteger))
                 }
             }
             Literal::Float(value) => {
@@ -591,36 +719,40 @@ impl Analyzer {
                 {
                     self.error(span, "浮点数字面量超出有限 f64 范围");
                 }
-                Some(ValueType::Float)
+                Some(VariableInfo::scalar(ValueType::Float))
             }
             Literal::String(string) => {
                 for part in &string.parts {
-                    if let StringPart::Interpolation(identifier) = part {
-                        self.resolve_read(identifier, scope);
+                    if let StringPart::Interpolation(identifier) = part
+                        && self
+                            .resolve_read(identifier, scope)
+                            .is_some_and(|info| !info.is_scalar())
+                    {
+                        self.error(identifier.span, "字符串插值不能直接插入数组");
                     }
                 }
-                Some(ValueType::String)
+                Some(VariableInfo::scalar(ValueType::String))
             }
-            Literal::Boolean(_) => Some(ValueType::Boolean),
+            Literal::Boolean(_) => Some(VariableInfo::scalar(ValueType::Boolean)),
         }
     }
 
-    fn resolve_read(&mut self, identifier: &Identifier, scope: &Scope) -> Option<ValueType> {
+    fn resolve_read(&mut self, identifier: &Identifier, scope: &Scope) -> Option<VariableInfo> {
         let name = identifier.kind.name();
         if let Some(variable) = scope.locals.get(name) {
-            Some(variable.value_type)
+            Some(variable.clone())
         } else if let Some(variable) = self.globals.get(name) {
-            Some(variable.value_type)
+            Some(variable.clone())
         } else {
             self.error(identifier.span, format!("变量“{name}”尚未声明或已删除"));
             None
         }
     }
 
-    fn resolve_writable(&mut self, identifier: &Identifier, scope: &Scope) -> Option<ValueType> {
+    fn resolve_writable(&mut self, identifier: &Identifier, scope: &Scope) -> Option<VariableInfo> {
         let name = identifier.kind.name();
         if let Some(variable) = scope.locals.get(name) {
-            Some(variable.value_type)
+            Some(variable.clone())
         } else if let Some(variable) = self.globals.get(name) {
             if scope.in_named_function && !scope.externals.contains(name) {
                 self.error(
@@ -629,7 +761,7 @@ impl Analyzer {
                 );
                 None
             } else {
-                Some(variable.value_type)
+                Some(variable.clone())
             }
         } else {
             self.error(identifier.span, format!("变量“{name}”尚未声明或已删除"));
@@ -639,20 +771,140 @@ impl Analyzer {
 
     fn require_assignable(
         &mut self,
-        expected: ValueType,
-        actual: ValueType,
+        expected: &VariableInfo,
+        actual: &VariableInfo,
         span: Span,
         context: &str,
     ) {
-        if !assignable(expected, actual) {
+        if !assignable_info(expected, actual) {
             self.error(
                 span,
                 format!(
                     "{context}类型不兼容：需要{}，得到{}",
-                    type_name(expected),
-                    type_name(actual)
+                    info_name(expected),
+                    info_name(actual)
                 ),
             );
+        }
+    }
+
+    fn check_array_access(
+        &mut self,
+        array: &Identifier,
+        indices: &[Expression],
+        scope: &mut Scope,
+        writable: bool,
+    ) -> Option<VariableInfo> {
+        let info = if writable {
+            self.resolve_writable(array, scope)
+        } else {
+            self.resolve_read(array, scope)
+        }?;
+        if info.is_scalar() {
+            self.error(array.span, format!("“{}”不是数组", array.kind.name()));
+            return None;
+        }
+        if indices.is_empty() || indices.len() > info.dimensions.len() {
+            self.error(
+                array.span,
+                format!(
+                    "数组“{}”是{}维，但提供了{}个下标",
+                    array.kind.name(),
+                    info.dimensions.len(),
+                    indices.len()
+                ),
+            );
+            return None;
+        }
+        for index in indices {
+            if let Some(index_type) = self.check_expression(index, scope)
+                && (!index_type.is_scalar() || index_type.value_type != ValueType::Integer)
+            {
+                self.error(index.span, "数组下标必须是整数");
+            }
+        }
+        Some(VariableInfo {
+            value_type: info.value_type,
+            dimensions: info.dimensions[indices.len()..].to_vec(),
+        })
+    }
+
+    fn check_array_initializer(
+        &mut self,
+        initializer: &crate::ast::ArrayInitializer,
+        expected: &VariableInfo,
+        scope: &mut Scope,
+        span: Span,
+    ) {
+        use crate::ast::ArrayInitializer;
+        match initializer {
+            ArrayInitializer::Flat(values) => {
+                let count = expected.dimensions.iter().product::<usize>();
+                if values.len() != count {
+                    self.error(
+                        span,
+                        format!("数组需要{count}个元素，但提供了{}个", values.len()),
+                    );
+                }
+                for value in values {
+                    if let Some(actual) = self.check_expression(value, scope) {
+                        self.require_assignable(
+                            &VariableInfo::scalar(expected.value_type),
+                            &actual,
+                            value.span,
+                            "数组元素",
+                        );
+                    }
+                }
+            }
+            ArrayInitializer::Group(groups) => {
+                if expected.dimensions.len() < 2 {
+                    self.error(span, "分组初始化层数超过数组维数");
+                    return;
+                }
+                if groups.len() != expected.dimensions[0] {
+                    self.error(
+                        span,
+                        format!(
+                            "当前维需要{}个分组，但提供了{}个",
+                            expected.dimensions[0],
+                            groups.len()
+                        ),
+                    );
+                }
+                let child = VariableInfo {
+                    value_type: expected.value_type,
+                    dimensions: expected.dimensions[1..].to_vec(),
+                };
+                for group in groups {
+                    self.check_array_initializer(group, &child, scope, span);
+                }
+            }
+            ArrayInitializer::Arithmetic {
+                first,
+                second,
+                expected_last,
+            } => {
+                if !matches!(
+                    expected.value_type,
+                    ValueType::Integer | ValueType::LongInteger
+                ) {
+                    self.error(span, "等差数列省略号只支持整数或长整数数组");
+                }
+                for value in [Some(first), Some(second), expected_last.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(actual) = self.check_expression(value, scope) {
+                        self.require_assignable(
+                            &VariableInfo::scalar(expected.value_type),
+                            &actual,
+                            value.span,
+                            "等差数列边界值",
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -674,6 +926,32 @@ fn assignable(expected: ValueType, actual: ValueType) -> bool {
         || (expected == ValueType::LongInteger && actual == ValueType::Integer)
         || (expected == ValueType::Float
             && matches!(actual, ValueType::Integer | ValueType::LongInteger))
+}
+
+fn assignable_info(expected: &VariableInfo, actual: &VariableInfo) -> bool {
+    expected.dimensions == actual.dimensions
+        && if expected.is_scalar() {
+            assignable(expected.value_type, actual.value_type)
+        } else {
+            expected.value_type == actual.value_type
+        }
+}
+
+fn info_name(info: &VariableInfo) -> String {
+    if info.is_scalar() {
+        type_name(info.value_type).to_owned()
+    } else {
+        format!(
+            "长度为{}的{}维{}数组",
+            info.dimensions
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join("、"),
+            info.dimensions.len(),
+            type_name(info.value_type)
+        )
+    }
 }
 
 fn types_compatible(left: ValueType, right: ValueType) -> bool {

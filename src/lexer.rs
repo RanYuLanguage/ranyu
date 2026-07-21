@@ -64,6 +64,16 @@ pub enum Keyword {
     CallFunction,
     Function,
     AssignTo,
+    LengthIs,
+    Dimension,
+    Array,
+    Of,
+    In,
+    SubscriptIs,
+    ElementSuffix,
+    EveryElementIs,
+    EveryElementAllEqual,
+    IndexedEveryElementAllEqual,
 }
 
 impl Keyword {
@@ -124,12 +134,28 @@ impl Keyword {
             Self::CallFunction => "调用函数",
             Self::Function => "函数",
             Self::AssignTo => "赋值给",
+            Self::LengthIs => "长度为",
+            Self::Dimension => "维",
+            Self::Array => "数组",
+            Self::Of => "的",
+            Self::In => "中",
+            Self::SubscriptIs => "下标为",
+            Self::ElementSuffix => "的元素",
+            Self::EveryElementIs => "每个元素都是",
+            Self::EveryElementAllEqual => "每个元素都等于",
+            Self::IndexedEveryElementAllEqual => "的每个元素都等于",
         }
     }
 }
 
 // 长关键字必须排在其前缀之前。
 const KEYWORDS: &[Keyword] = &[
+    Keyword::IndexedEveryElementAllEqual,
+    Keyword::EveryElementAllEqual,
+    Keyword::EveryElementIs,
+    Keyword::SubscriptIs,
+    Keyword::ElementSuffix,
+    Keyword::LengthIs,
     Keyword::GreaterEqual,
     Keyword::LessEqual,
     Keyword::ExternalVariable,
@@ -184,6 +210,10 @@ const KEYWORDS: &[Keyword] = &[
     Keyword::Return,
     Keyword::Type,
     Keyword::Function,
+    Keyword::Dimension,
+    Keyword::Array,
+    Keyword::Of,
+    Keyword::In,
 ];
 
 /// 源码结构标点。
@@ -196,6 +226,8 @@ pub enum Punctuation {
     ArgumentSeparator,
     LeftParen,
     RightParen,
+    AsciiComma,
+    Ellipsis,
 }
 
 impl Punctuation {
@@ -292,6 +324,8 @@ struct Lexer<'source> {
     column: usize,
     tokens: Vec<Token>,
     diagnostics: Vec<Diagnostic>,
+    index_group_style: Option<bool>, // true 表示半角，false 表示中文全角
+    index_group_depth: usize,
 }
 
 impl<'source> Lexer<'source> {
@@ -304,6 +338,8 @@ impl<'source> Lexer<'source> {
             column: 1,
             tokens: Vec::new(),
             diagnostics: Vec::new(),
+            index_group_style: None,
+            index_group_depth: 0,
         }
     }
 
@@ -326,13 +362,75 @@ impl<'source> Lexer<'source> {
                 '“' => self.scan_string(),
                 '‘' => self.scan_quoted_identifier(),
                 '0'..='9' => self.scan_number(),
+                '，' if self.index_group_style == Some(true) => {
+                    let start = self.position();
+                    self.advance();
+                    self.error_from(start, "半角下标组必须使用半角逗号“,”");
+                }
                 '，' => self.single_char(TokenKind::Punctuation(Punctuation::Comma)),
                 '。' => self.single_char(TokenKind::Punctuation(Punctuation::FullStop)),
                 '；' => self.single_char(TokenKind::Punctuation(Punctuation::Semicolon)),
                 '：' => self.single_char(TokenKind::Punctuation(Punctuation::Colon)),
                 '、' => self.single_char(TokenKind::Punctuation(Punctuation::ArgumentSeparator)),
-                '(' | '（' => self.single_char(TokenKind::Punctuation(Punctuation::LeftParen)),
-                ')' | '）' => self.single_char(TokenKind::Punctuation(Punctuation::RightParen)),
+                ',' if self.index_group_style == Some(true) => {
+                    self.single_char(TokenKind::Punctuation(Punctuation::AsciiComma))
+                }
+                ',' => self.scan_invalid_character(),
+                '…' if self.starts_with("……") => {
+                    self.fixed_token("……".len(), TokenKind::Punctuation(Punctuation::Ellipsis));
+                }
+                '(' => {
+                    if self.index_group_style.is_some() {
+                        self.index_group_depth += 1;
+                    } else if self.tokens.last().is_some_and(|token| {
+                        matches!(token.kind, TokenKind::Keyword(Keyword::SubscriptIs))
+                    }) {
+                        self.index_group_style = Some(true);
+                        self.index_group_depth = 1;
+                    }
+                    self.single_char(TokenKind::Punctuation(Punctuation::LeftParen));
+                }
+                '（' => {
+                    if self.index_group_style.is_some() {
+                        self.index_group_depth += 1;
+                    } else if self.tokens.last().is_some_and(|token| {
+                        matches!(token.kind, TokenKind::Keyword(Keyword::SubscriptIs))
+                    }) {
+                        self.index_group_style = Some(false);
+                        self.index_group_depth = 1;
+                    }
+                    self.single_char(TokenKind::Punctuation(Punctuation::LeftParen));
+                }
+                ')' => {
+                    if self.index_group_style.is_some() {
+                        if self.index_group_depth == 1 && self.index_group_style == Some(false) {
+                            let start = self.position();
+                            self.advance();
+                            self.error_from(start, "中文下标组必须使用中文右括号“）”");
+                            continue;
+                        }
+                        self.index_group_depth -= 1;
+                        if self.index_group_depth == 0 {
+                            self.index_group_style = None;
+                        }
+                    }
+                    self.single_char(TokenKind::Punctuation(Punctuation::RightParen));
+                }
+                '）' => {
+                    if self.index_group_style.is_some() {
+                        if self.index_group_depth == 1 && self.index_group_style == Some(true) {
+                            let start = self.position();
+                            self.advance();
+                            self.error_from(start, "半角下标组必须使用半角右括号“)”");
+                            continue;
+                        }
+                        self.index_group_depth -= 1;
+                        if self.index_group_depth == 0 {
+                            self.index_group_style = None;
+                        }
+                    }
+                    self.single_char(TokenKind::Punctuation(Punctuation::RightParen));
+                }
                 '+' => self.single_char(TokenKind::Operator(Operator::Add)),
                 '-' => self.single_char(TokenKind::Operator(Operator::Subtract)),
                 '*' => self.single_char(TokenKind::Operator(Operator::Multiply)),
