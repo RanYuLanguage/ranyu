@@ -59,6 +59,7 @@ impl fmt::Display for Value {
 struct Variable {
     declared_type: ValueType,
     value: Value,
+    is_constant: bool,
 }
 
 #[derive(Default)]
@@ -151,7 +152,12 @@ impl<'program> Interpreter<'program> {
         match &statement.kind {
             StatementKind::VariableDeclaration { declarations } => {
                 for declaration in declarations {
-                    let value = if let Some(dimensions) = &declaration.kind.dimensions {
+                    let value = if declaration.kind.dimensions.is_some() {
+                        let dimensions = self
+                            .checked
+                            .resolved_dimensions
+                            .get(&declaration.span.start.offset)
+                            .expect("通过语义检查的数组声明必须已有已解析长度");
                         let fill = if let Some(initializer) = &declaration.kind.fill_initializer {
                             let value = self.evaluate(initializer)?;
                             self.coerce_value(
@@ -188,6 +194,7 @@ impl<'program> Interpreter<'program> {
                         Variable {
                             declared_type: declaration.kind.value_type.kind,
                             value,
+                            is_constant: declaration.kind.is_constant,
                         },
                     );
                 }
@@ -392,6 +399,7 @@ impl<'program> Interpreter<'program> {
                 Variable {
                     declared_type: parameter.kind.value_type.kind,
                     value,
+                    is_constant: false,
                 },
             );
         }
@@ -719,6 +727,19 @@ impl<'program> Interpreter<'program> {
 
     fn writable_variable_mut(&mut self, identifier: &Identifier) -> RuntimeResult<&mut Variable> {
         let name = identifier.kind.name();
+        let is_constant = self
+            .frames
+            .last()
+            .and_then(|frame| frame.locals.get(name))
+            .or_else(|| self.globals.get(name))
+            .is_some_and(|variable| variable.is_constant);
+        if is_constant {
+            return Err(Diagnostic::error(
+                self.checked.file.clone(),
+                format!("常量“{name}”不能修改"),
+                identifier.span,
+            ));
+        }
         let local = self
             .frames
             .last()
@@ -1293,6 +1314,16 @@ mod tests {
 
         let overflow = run("溢出.ranyu", "输出2147483647加1。\n").expect_err("整数运算应检查溢出");
         assert!(overflow[0].message.contains("整数运算溢出"));
+    }
+
+    #[test]
+    fn uses_integer_constants_in_expressions_and_array_lengths() {
+        let result = run_ok(
+            "定义整数常量基数等于2、整数常量长度等于基数乘以3。\n\
+             定义长度为长度的整数数组A，每个元素都是7。\n\
+             输出A中下标为（6）的元素。\n",
+        );
+        assert_eq!(result.output, "7");
     }
 
     #[test]

@@ -12,6 +12,7 @@ use crate::diagnostic::{Diagnostic, Position, Span};
 pub enum Keyword {
     Define,
     Variable,
+    Constant,
     Assign,
     Equal,
     IntegerType,
@@ -82,6 +83,7 @@ impl Keyword {
         match self {
             Self::Define => "定义",
             Self::Variable => "变量",
+            Self::Constant => "常量",
             Self::Assign => "令",
             Self::Equal => "等于",
             Self::IntegerType => "整数",
@@ -183,6 +185,7 @@ const KEYWORDS: &[Keyword] = &[
     Keyword::FloatType,
     Keyword::BooleanType,
     Keyword::Variable,
+    Keyword::Constant,
     Keyword::Define,
     Keyword::Assign,
     Keyword::Equal,

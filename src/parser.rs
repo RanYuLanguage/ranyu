@@ -2,12 +2,12 @@
 
 use crate::{
     ast::{
-        AdjustOperator, ArrayInitializer, BinaryOperator, Block, CallArgument, CallArgumentKind,
-        Conditional, ConditionalBranch, Expression, ExpressionKind, FunctionBody, FunctionCall,
-        FunctionSignature, Identifier, IdentifierKind, Literal, Parameter, ParameterKind, Program,
-        Spanned, Statement, StatementKind, StepOperator, StringLiteral, StringPart, TopLevel,
-        TopLevelKind, TypeNode, UnaryOperator, ValueType, VariableDeclaration,
-        VariableDeclarationKind,
+        AdjustOperator, ArrayInitializer, ArrayLength, ArrayLengthKind, BinaryOperator, Block,
+        CallArgument, CallArgumentKind, Conditional, ConditionalBranch, Expression, ExpressionKind,
+        FunctionBody, FunctionCall, FunctionSignature, Identifier, IdentifierKind, Literal,
+        Parameter, ParameterKind, Program, Spanned, Statement, StatementKind, StepOperator,
+        StringLiteral, StringPart, TopLevel, TopLevelKind, TypeNode, UnaryOperator, ValueType,
+        VariableDeclaration, VariableDeclarationKind,
     },
     diagnostic::{Diagnostic, Position, Span},
     lexer::{self, Keyword, Operator, Punctuation, Token, TokenKind},
@@ -168,7 +168,7 @@ impl<'tokens> Parser<'tokens> {
         Ok(Spanned::new(ParameterKind { value_type, name }, span))
     }
 
-    fn parse_return_type(&mut self) -> ParseResult<(TypeNode, Option<Vec<usize>>)> {
+    fn parse_return_type(&mut self) -> ParseResult<(TypeNode, Option<Vec<ArrayLength>>)> {
         let dimensions = if self.at_keyword(Keyword::LengthIs) {
             Some(self.parse_dimensions()?)
         } else {
@@ -373,17 +373,31 @@ impl<'tokens> Parser<'tokens> {
         };
         let value_type = self.parse_type("“定义”后需要变量或数组的元素类型")?;
         let start = value_type.span.start;
-        if dimensions.is_some() {
+        let is_constant = if dimensions.is_some() {
             self.expect_keyword(Keyword::Array, "数组元素类型后需要“数组”")?;
+            false
         } else {
-            self.expect_keyword(Keyword::Variable, "变量类型后需要“变量”")?;
-        }
+            if self.consume_keyword(Keyword::Variable) {
+                false
+            } else if self.consume_keyword(Keyword::Constant) {
+                true
+            } else {
+                return Err(self.error_current("类型后需要“变量”或“常量”"));
+            }
+        };
         let name = self.parse_identifier("声明后需要名称")?;
         let initializer = if dimensions.is_none() && self.consume_keyword(Keyword::Equal) {
             Some(self.parse_expression()?)
         } else {
             None
         };
+        if is_constant && initializer.is_none() {
+            return Err(Diagnostic::error(
+                self.file.clone(),
+                "常量必须在声明时赋值",
+                name.span,
+            ));
+        }
         let fill_initializer = if dimensions.is_some()
             && self.at_punctuation(Punctuation::Comma)
             && self.next_is_keyword(Keyword::EveryElementIs)
@@ -399,6 +413,7 @@ impl<'tokens> Parser<'tokens> {
                 value_type,
                 name,
                 initializer,
+                is_constant,
                 dimensions,
                 fill_initializer,
             },
@@ -406,7 +421,7 @@ impl<'tokens> Parser<'tokens> {
         ))
     }
 
-    fn parse_dimensions(&mut self) -> ParseResult<Vec<usize>> {
+    fn parse_dimensions(&mut self) -> ParseResult<Vec<ArrayLength>> {
         self.expect_keyword(Keyword::LengthIs, "数组声明需要“长度为”")?;
         let mut dimensions = vec![self.parse_positive_length()?];
         while self.consume_punctuation(Punctuation::ArgumentSeparator) {
@@ -435,26 +450,37 @@ impl<'tokens> Parser<'tokens> {
         Ok(dimensions)
     }
 
-    fn parse_positive_length(&mut self) -> ParseResult<usize> {
+    fn parse_positive_length(&mut self) -> ParseResult<ArrayLength> {
         let token = self.advance().clone();
-        let TokenKind::Integer(text) = token.kind else {
-            return Err(Diagnostic::error(
-                self.file.clone(),
-                "数组长度必须是正整数字面量",
-                token.span,
-            ));
+        let kind = match token.kind {
+            TokenKind::Integer(text) => {
+                let value = text.parse::<usize>().map_err(|_| {
+                    Diagnostic::error(self.file.clone(), "数组长度过大", token.span)
+                })?;
+                if value == 0 {
+                    return Err(Diagnostic::error(
+                        self.file.clone(),
+                        "数组长度必须大于0",
+                        token.span,
+                    ));
+                }
+                ArrayLengthKind::Literal(value)
+            }
+            TokenKind::Identifier(name) => {
+                ArrayLengthKind::Constant(Spanned::new(IdentifierKind::Plain(name), token.span))
+            }
+            TokenKind::QuotedIdentifier(name) => {
+                ArrayLengthKind::Constant(Spanned::new(IdentifierKind::Quoted(name), token.span))
+            }
+            _ => {
+                return Err(Diagnostic::error(
+                    self.file.clone(),
+                    "数组长度必须是正整数字面量或整数常量",
+                    token.span,
+                ));
+            }
         };
-        let value = text
-            .parse::<usize>()
-            .map_err(|_| Diagnostic::error(self.file.clone(), "数组长度过大", token.span))?;
-        if value == 0 {
-            return Err(Diagnostic::error(
-                self.file.clone(),
-                "数组长度必须大于0",
-                token.span,
-            ));
-        }
-        Ok(value)
+        Ok(Spanned::new(kind, token.span))
     }
 
     fn parse_external_variable_declaration(&mut self) -> ParseResult<StatementKind> {
@@ -1750,5 +1776,17 @@ mod tests {
         let diagnostics =
             parse_tokens("a", &tokens[..tokens.len() - 1]).expect_err("缺少 EOF 应报错");
         assert!(diagnostics[0].message.contains("文件结束标记"));
+    }
+
+    #[test]
+    fn requires_constant_initializer_and_accepts_constant_array_length() {
+        parse_ok("定义整数常量N等于4，定义长度为N的整数数组A。\n");
+        let diagnostics =
+            parse("错误.ranyu", "定义整数常量N。\n").expect_err("常量缺少初始值应报错");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|item| item.message.contains("声明时赋值"))
+        );
     }
 }

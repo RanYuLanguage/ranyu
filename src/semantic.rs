@@ -4,9 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     ast::{
-        BinaryOperator, Block, CallArgumentKind, Conditional, Expression, ExpressionKind,
-        FunctionBody, FunctionSignature, Identifier, Literal, Program, Statement, StatementKind,
-        StringPart, TopLevelKind, UnaryOperator, ValueType,
+        ArrayLength, ArrayLengthKind, BinaryOperator, Block, CallArgumentKind, Conditional,
+        Expression, ExpressionKind, FunctionBody, FunctionSignature, Identifier, Literal, Program,
+        Statement, StatementKind, StringPart, TopLevelKind, UnaryOperator, ValueType,
     },
     diagnostic::{Diagnostic, Span},
 };
@@ -29,6 +29,7 @@ pub struct CheckedProgram {
     pub(crate) declarations: HashMap<usize, FunctionId>,
     pub(crate) calls: HashMap<usize, FunctionId>,
     pub(crate) function_references: HashMap<usize, FunctionId>,
+    pub(crate) resolved_dimensions: HashMap<usize, Vec<usize>>,
 }
 
 /// 对 AST 执行名称、类型、作用域和控制流检查。
@@ -46,6 +47,7 @@ pub fn analyze(
             declarations: analyzer.declarations,
             calls: analyzer.calls,
             function_references: analyzer.function_references,
+            resolved_dimensions: analyzer.resolved_dimensions,
         })
     } else {
         Err(analyzer.diagnostics)
@@ -56,6 +58,8 @@ pub fn analyze(
 struct VariableInfo {
     value_type: ValueType,
     dimensions: Vec<usize>,
+    is_constant: bool,
+    integer_constant: Option<i64>,
 }
 
 impl VariableInfo {
@@ -63,6 +67,8 @@ impl VariableInfo {
         Self {
             value_type,
             dimensions: Vec::new(),
+            is_constant: false,
+            integer_constant: None,
         }
     }
     fn is_scalar(&self) -> bool {
@@ -110,6 +116,7 @@ struct Analyzer {
     calls: HashMap<usize, FunctionId>,
     function_references: HashMap<usize, FunctionId>,
     called_at: HashMap<FunctionId, Vec<Span>>,
+    resolved_dimensions: HashMap<usize, Vec<usize>>,
 }
 
 impl Analyzer {
@@ -124,6 +131,7 @@ impl Analyzer {
             calls: HashMap::new(),
             function_references: HashMap::new(),
             called_at: HashMap::new(),
+            resolved_dimensions: HashMap::new(),
         }
     }
 
@@ -168,6 +176,13 @@ impl Analyzer {
         body: Option<FunctionBody>,
         item_span: Span,
     ) -> FunctionId {
+        if let Some(lengths) = &signature.return_dimensions {
+            let scope = Scope::anonymous();
+            if let Some(dimensions) = self.resolve_array_lengths(lengths, &scope) {
+                self.resolved_dimensions
+                    .insert(signature.span.start.offset, dimensions);
+            }
+        }
         let name = signature.name.kind.name().to_owned();
         if self.active_functions.contains_key(&name) {
             self.error(signature.name.span, format!("函数“{name}”已声明且尚未删除"));
@@ -220,7 +235,13 @@ impl Analyzer {
     ) {
         let return_type = signature.return_type.as_ref().map(|node| VariableInfo {
             value_type: node.kind,
-            dimensions: signature.return_dimensions.clone().unwrap_or_default(),
+            dimensions: self
+                .resolved_dimensions
+                .get(&signature.span.start.offset)
+                .cloned()
+                .unwrap_or_default(),
+            is_constant: false,
+            integer_constant: None,
         });
         let mut scope = Scope::function(return_type.clone());
         for parameter in &signature.parameters {
@@ -229,6 +250,8 @@ impl Analyzer {
                 VariableInfo {
                     value_type: parameter.kind.value_type.kind,
                     dimensions: Vec::new(),
+                    is_constant: false,
+                    integer_constant: None,
                 },
             );
         }
@@ -283,6 +306,27 @@ impl Analyzer {
                             "变量初始值",
                         );
                     }
+                    let integer_constant = if declaration.kind.is_constant {
+                        declaration
+                            .kind
+                            .initializer
+                            .as_ref()
+                            .and_then(|initializer| {
+                                self.evaluate_integer_constant(initializer, scope)
+                            })
+                    } else {
+                        None
+                    };
+                    let dimensions = declaration
+                        .kind
+                        .dimensions
+                        .as_ref()
+                        .and_then(|lengths| self.resolve_array_lengths(lengths, scope))
+                        .unwrap_or_default();
+                    if declaration.kind.dimensions.is_some() {
+                        self.resolved_dimensions
+                            .insert(declaration.span.start.offset, dimensions.clone());
+                    }
                     if let Some(initializer) = &declaration.kind.fill_initializer
                         && let Some(actual) = self.check_expression(initializer, scope)
                     {
@@ -303,7 +347,9 @@ impl Analyzer {
                             variable_name,
                             VariableInfo {
                                 value_type: declaration.kind.value_type.kind,
-                                dimensions: declaration.kind.dimensions.clone().unwrap_or_default(),
+                                dimensions,
+                                is_constant: declaration.kind.is_constant,
+                                integer_constant,
                             },
                         );
                     }
@@ -314,7 +360,11 @@ impl Analyzer {
                     self.error(statement.span, "“外界变量”只能出现在命名函数体内");
                 } else {
                     for name in names {
-                        if !self.globals.contains_key(name.kind.name()) {
+                        if let Some(info) = self.globals.get(name.kind.name())
+                            && info.is_constant
+                        {
+                            self.error(name.span, "常量不能声明为外界变量");
+                        } else if !self.globals.contains_key(name.kind.name()) {
                             self.error(
                                 name.span,
                                 format!("外界变量“{}”尚未声明", name.kind.name()),
@@ -328,12 +378,24 @@ impl Analyzer {
             StatementKind::DeleteVariable { name } => {
                 let variable_name = name.kind.name();
                 if scope.in_named_function {
-                    if scope.locals.remove(variable_name).is_none() {
+                    if scope
+                        .locals
+                        .get(variable_name)
+                        .is_some_and(|info| info.is_constant)
+                    {
+                        self.error(name.span, format!("常量“{variable_name}”不能删除"));
+                    } else if scope.locals.remove(variable_name).is_none() {
                         self.error(
                             name.span,
                             format!("当前函数没有局部变量“{variable_name}”可删除"),
                         );
                     }
+                } else if self
+                    .globals
+                    .get(variable_name)
+                    .is_some_and(|info| info.is_constant)
+                {
+                    self.error(name.span, format!("常量“{variable_name}”不能删除"));
                 } else if self.globals.remove(variable_name).is_none() {
                     self.error(name.span, format!("变量“{variable_name}”尚未声明"));
                 }
@@ -577,7 +639,13 @@ impl Analyzer {
                         &destination_type,
                         &VariableInfo {
                             value_type: return_type.kind,
-                            dimensions: signature.return_dimensions.clone().unwrap_or_default(),
+                            dimensions: self
+                                .resolved_dimensions
+                                .get(&signature.span.start.offset)
+                                .cloned()
+                                .unwrap_or_default(),
+                            is_constant: false,
+                            integer_constant: None,
                         },
                         destination.span,
                         "函数返回值",
@@ -752,8 +820,16 @@ impl Analyzer {
     fn resolve_writable(&mut self, identifier: &Identifier, scope: &Scope) -> Option<VariableInfo> {
         let name = identifier.kind.name();
         if let Some(variable) = scope.locals.get(name) {
+            if variable.is_constant {
+                self.error(identifier.span, format!("常量“{name}”不能修改"));
+                return None;
+            }
             Some(variable.clone())
         } else if let Some(variable) = self.globals.get(name) {
+            if variable.is_constant {
+                self.error(identifier.span, format!("常量“{name}”不能修改"));
+                return None;
+            }
             if scope.in_named_function && !scope.externals.contains(name) {
                 self.error(
                     identifier.span,
@@ -766,6 +842,75 @@ impl Analyzer {
         } else {
             self.error(identifier.span, format!("变量“{name}”尚未声明或已删除"));
             None
+        }
+    }
+
+    fn resolve_array_lengths(
+        &mut self,
+        lengths: &[ArrayLength],
+        scope: &Scope,
+    ) -> Option<Vec<usize>> {
+        let mut resolved = Vec::with_capacity(lengths.len());
+        let mut valid = true;
+        for length in lengths {
+            let value = match &length.kind {
+                ArrayLengthKind::Literal(value) => Some(*value),
+                ArrayLengthKind::Constant(identifier) => {
+                    self.resolve_read(identifier, scope).and_then(|info| {
+                        if !info.is_constant || info.value_type != ValueType::Integer {
+                            self.error(identifier.span, "数组长度名称必须是整数常量");
+                            None
+                        } else {
+                            info.integer_constant
+                                .and_then(|value| usize::try_from(value).ok())
+                        }
+                    })
+                }
+            };
+            match value {
+                Some(0) | None => {
+                    self.error(length.span, "数组长度必须是可求值且大于0的整数常量");
+                    valid = false;
+                }
+                Some(value) => resolved.push(value),
+            }
+        }
+        valid.then_some(resolved)
+    }
+
+    fn evaluate_integer_constant(&self, expression: &Expression, scope: &Scope) -> Option<i64> {
+        match &expression.kind {
+            ExpressionKind::Literal(Literal::Integer(text)) => text.parse().ok(),
+            ExpressionKind::Identifier(identifier) => scope
+                .locals
+                .get(identifier.kind.name())
+                .or_else(|| self.globals.get(identifier.kind.name()))
+                .and_then(|info| info.is_constant.then_some(info.integer_constant).flatten()),
+            ExpressionKind::Unary { operator, operand } => {
+                let value = self.evaluate_integer_constant(operand, scope)?;
+                match operator {
+                    UnaryOperator::Positive => Some(value),
+                    UnaryOperator::Negative => value.checked_neg(),
+                    UnaryOperator::Not => None,
+                }
+            }
+            ExpressionKind::Binary {
+                left,
+                operator,
+                right,
+            } => {
+                let left = self.evaluate_integer_constant(left, scope)?;
+                let right = self.evaluate_integer_constant(right, scope)?;
+                match operator {
+                    BinaryOperator::Add => left.checked_add(right),
+                    BinaryOperator::Subtract => left.checked_sub(right),
+                    BinaryOperator::Multiply => left.checked_mul(right),
+                    BinaryOperator::Divide => left.checked_div(right),
+                    BinaryOperator::Remainder => left.checked_rem(right),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -826,6 +971,8 @@ impl Analyzer {
         Some(VariableInfo {
             value_type: info.value_type,
             dimensions: info.dimensions[indices.len()..].to_vec(),
+            is_constant: false,
+            integer_constant: None,
         })
     }
 
@@ -875,6 +1022,8 @@ impl Analyzer {
                 let child = VariableInfo {
                     value_type: expected.value_type,
                     dimensions: expected.dimensions[1..].to_vec(),
+                    is_constant: false,
+                    integer_constant: None,
                 };
                 for group in groups {
                     self.check_array_initializer(group, &child, scope, span);
@@ -1206,6 +1355,30 @@ mod tests {
             errors
                 .iter()
                 .any(|error| error.message.contains("长整数范围"))
+        );
+    }
+
+    #[test]
+    fn rejects_constant_mutation_and_invalid_constant_lengths() {
+        let errors = diagnostics(
+            "定义整数常量N等于2。\n\
+             令N等于3。\n\
+             定义整数变量M等于2。\n\
+             定义长度为M的整数数组A。\n\
+             定义长整数常量L等于2。\n\
+             定义长度为L的整数数组B。\n",
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("常量“N”不能修改"))
+        );
+        assert!(
+            errors
+                .iter()
+                .filter(|error| error.message.contains("整数常量"))
+                .count()
+                >= 2
         );
     }
 }

@@ -64,7 +64,7 @@ pub struct FunctionSignature {
     pub parameters: Vec<Parameter>,
     pub return_type: Option<TypeNode>,
     /// 数组返回值的各维长度；`None` 表示返回基础值。
-    pub return_dimensions: Option<Vec<usize>>,
+    pub return_dimensions: Option<Vec<ArrayLength>>,
     pub span: Span,
 }
 
@@ -181,10 +181,21 @@ pub struct VariableDeclarationKind {
     pub value_type: TypeNode,
     pub name: Identifier,
     pub initializer: Option<Expression>,
+    /// 常量必须带初始值，且声明后不可修改。
+    pub is_constant: bool,
     /// `Some` 表示数组声明，并保留长度为一的维度。
-    pub dimensions: Option<Vec<usize>>,
+    pub dimensions: Option<Vec<ArrayLength>>,
     /// “每个元素都是……”声明初始化子句。
     pub fill_initializer: Option<Expression>,
+}
+
+/// 数组声明中尚待语义阶段解析的长度。
+pub type ArrayLength = Spanned<ArrayLengthKind>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArrayLengthKind {
+    Literal(usize),
+    Constant(Identifier),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
