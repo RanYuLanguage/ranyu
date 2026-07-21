@@ -1,10 +1,11 @@
 //! 然语（RanYu）Rust 实现入口。
 //!
-//! 词法器、解析器、AST 和解释器将以 `docs/grammar.ebnf`
-//! 为事实来源。
+//! 词法器、解析器、AST、解释器和源码格式化器将以
+//! `docs/grammar.ebnf` 为事实来源。
 
 pub mod ast;
 pub mod diagnostic;
+pub mod formatter;
 pub mod interpreter;
 pub mod lexer;
 pub mod parser;
@@ -14,7 +15,7 @@ use diagnostic::Diagnostic;
 use interpreter::ExecutionResult;
 
 /// 当前语言规范草案版本。
-pub const LANGUAGE_SPEC_VERSION: &str = "0.1";
+pub const LANGUAGE_SPEC_VERSION: &str = "0.2";
 
 /// 解析、检查并执行一份然语源码。
 pub fn run(file: impl Into<String>, source: &str) -> Result<ExecutionResult, Vec<Diagnostic>> {
