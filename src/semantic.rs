@@ -5,8 +5,9 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     ast::{
         ArrayLength, ArrayLengthKind, BinaryOperator, Block, CallArgumentKind, Conditional,
-        Expression, ExpressionKind, FunctionBody, FunctionSignature, Identifier, Literal, Program,
-        Statement, StatementKind, StringPart, TopLevelKind, UnaryOperator, ValueType,
+        Expression, ExpressionKind, FunctionBody, FunctionSignature, Identifier, IdentifierKind,
+        Literal, Program, Statement, StatementKind, StringPart, TopLevelKind, UnaryOperator,
+        ValueType, VariableDeclaration,
     },
     diagnostic::{Diagnostic, Span},
 };
@@ -296,15 +297,17 @@ impl Analyzer {
                             format!("变量“{variable_name}”已声明且尚未删除"),
                         );
                     }
-                    if let Some(initializer) = &declaration.kind.initializer
-                        && let Some(actual) = self.check_expression(initializer, scope)
-                    {
-                        self.require_assignable(
-                            &VariableInfo::scalar(declaration.kind.value_type.kind),
-                            &actual,
-                            initializer.span,
-                            "变量初始值",
-                        );
+                    if let Some(initializer) = &declaration.kind.initializer {
+                        let diagnostic_start = self.diagnostics.len();
+                        if let Some(actual) = self.check_expression(initializer, scope) {
+                            self.require_assignable(
+                                &VariableInfo::scalar(declaration.kind.value_type.kind),
+                                &actual,
+                                initializer.span,
+                                "变量初始值",
+                            );
+                        }
+                        self.add_declaration_name_hint(declaration, initializer, diagnostic_start);
                     }
                     let integer_constant = if declaration.kind.is_constant {
                         declaration
@@ -1061,6 +1064,30 @@ impl Analyzer {
         self.diagnostics
             .push(Diagnostic::error(self.file.clone(), message, span));
     }
+
+    fn add_declaration_name_hint(
+        &mut self,
+        declaration: &VariableDeclaration,
+        initializer: &Expression,
+        diagnostic_start: usize,
+    ) {
+        if self.diagnostics.len() == diagnostic_start {
+            return;
+        }
+        let (IdentifierKind::Plain(declared_name), ExpressionKind::Identifier(initializer_name)) =
+            (&declaration.kind.name.kind, &initializer.kind)
+        else {
+            return;
+        };
+        let IdentifierKind::Plain(initializer_name) = &initializer_name.kind else {
+            return;
+        };
+        let candidate = format!("{declared_name}等于{initializer_name}");
+        let hint = format!("；如果原意是使用名称“{candidate}”，请使用中文单引号写作‘{candidate}’");
+        for diagnostic in &mut self.diagnostics[diagnostic_start..] {
+            diagnostic.message.push_str(&hint);
+        }
+    }
 }
 
 fn is_numeric(value_type: ValueType) -> bool {
@@ -1232,6 +1259,16 @@ mod tests {
         assert!(errors.iter().any(|error| error.message.contains("变量“A”")));
         assert!(errors.iter().any(|error| error.message.contains("已声明")));
         assert!(errors.iter().all(|error| error.span.start.line > 0));
+    }
+
+    #[test]
+    fn suggests_a_quoted_name_when_declaration_initialization_fails() {
+        let errors = diagnostics("定义布尔变量二等于一。\n");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            errors[0].message,
+            "变量“一”尚未声明或已删除；如果原意是使用名称“二等于一”，请使用中文单引号写作‘二等于一’"
+        );
     }
 
     #[test]

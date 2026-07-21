@@ -385,7 +385,14 @@ impl<'tokens> Parser<'tokens> {
                 return Err(self.error_current("类型后需要“变量”或“常量”"));
             }
         };
-        let name = self.parse_identifier("声明后需要名称")?;
+        let declaration_kind = if dimensions.is_some() {
+            "数组"
+        } else if is_constant {
+            "常量"
+        } else {
+            "变量"
+        };
+        let name = self.parse_declaration_name(declaration_kind)?;
         let initializer = if dimensions.is_none() && self.consume_keyword(Keyword::Equal) {
             Some(self.parse_expression()?)
         } else {
@@ -494,7 +501,11 @@ impl<'tokens> Parser<'tokens> {
 
     fn parse_assignment(&mut self) -> ParseResult<StatementKind> {
         self.expect_keyword(Keyword::Assign, "赋值语句必须以“令”开始")?;
-        let target = self.parse_identifier("“令”后需要变量名")?;
+        let target = self.parse_name_before_keywords(
+            "变量",
+            &[Keyword::In, Keyword::Equal],
+            "“令”后需要变量名",
+        )?;
         if self.consume_keyword(Keyword::In) {
             if self.consume_keyword(Keyword::EveryElementAllEqual) {
                 let value = self.parse_expression()?;
@@ -1033,15 +1044,76 @@ impl<'tokens> Parser<'tokens> {
     }
 
     fn parse_identifier(&mut self, message: &str) -> ParseResult<Identifier> {
-        let token = self
-            .advance_if_identifier()
-            .ok_or_else(|| self.error_current(message))?;
+        let token = match self.advance_if_identifier() {
+            Some(token) => token,
+            None => {
+                if let TokenKind::Keyword(keyword) = self.current_token().kind {
+                    return Err(self.error_current(format!(
+                        "当前位置是关键字“{}”，不能直接作为名称；如果它是名称的一部分，请使用中文单引号括起完整名称",
+                        keyword.lexeme()
+                    )));
+                }
+                return Err(self.error_current(message));
+            }
+        };
         let kind = match &token.kind {
             TokenKind::Identifier(name) => IdentifierKind::Plain(name.clone()),
             TokenKind::QuotedIdentifier(name) => IdentifierKind::Quoted(name.clone()),
             _ => return Err(self.error_current(message)),
         };
         Ok(Spanned::new(kind, token.span))
+    }
+
+    fn parse_declaration_name(&mut self, declaration_kind: &str) -> ParseResult<Identifier> {
+        self.parse_name_before_keywords(declaration_kind, &[Keyword::Equal], "声明后需要名称")
+    }
+
+    fn parse_name_before_keywords(
+        &mut self,
+        name_kind: &str,
+        terminators: &[Keyword],
+        missing_message: &str,
+    ) -> ParseResult<Identifier> {
+        let mut index = self.current;
+        let mut previous_end = None;
+        let mut candidate = String::new();
+        let mut first_keyword = None;
+
+        while let Some(token) = self.tokens.get(index) {
+            if previous_end.is_some_and(|end| end != token.span.start.offset) {
+                break;
+            }
+
+            match &token.kind {
+                TokenKind::Identifier(part) => candidate.push_str(part),
+                TokenKind::Keyword(keyword)
+                    if !candidate.is_empty() && terminators.contains(keyword) =>
+                {
+                    break;
+                }
+                TokenKind::Keyword(keyword) => {
+                    candidate.push_str(keyword.lexeme());
+                    first_keyword.get_or_insert((*keyword, token.span));
+                }
+                _ => break,
+            }
+
+            previous_end = Some(token.span.end.offset);
+            index += 1;
+        }
+
+        if let Some((keyword, span)) = first_keyword {
+            return Err(Diagnostic::error(
+                self.file.clone(),
+                format!(
+                    "{name_kind}名称“{candidate}”中包含关键字“{}”，请使用中文单引号写作‘{candidate}’",
+                    keyword.lexeme()
+                ),
+                span,
+            ));
+        }
+
+        self.parse_identifier(missing_message)
     }
 
     fn parse_type(&mut self, message: &str) -> ParseResult<TypeNode> {
@@ -1174,6 +1246,26 @@ impl<'tokens> Parser<'tokens> {
     ) -> ParseResult<&'tokens Token> {
         if self.at_punctuation(punctuation) {
             Ok(self.advance())
+        } else if let (
+            Some(Token {
+                kind: TokenKind::Identifier(prefix),
+                span: prefix_span,
+            }),
+            Token {
+                kind: TokenKind::Keyword(keyword),
+                span: keyword_span,
+            },
+        ) = (
+            self.tokens.get(self.current.wrapping_sub(1)),
+            self.current_token(),
+        ) && prefix_span.end.offset == keyword_span.start.offset
+        {
+            Err(self.error_current(format!(
+                "普通标识符“{prefix}”后紧接关键字“{}”；如果名称是“{prefix}{}”，请使用中文单引号写作‘{prefix}{}’",
+                keyword.lexeme(),
+                keyword.lexeme(),
+                keyword.lexeme()
+            )))
         } else {
             Err(self.error_current(message))
         }
@@ -1746,6 +1838,57 @@ mod tests {
         assert_eq!(diagnostics[0].span.start.line, 1);
         assert_eq!(diagnostics[1].span.start.line, 2);
         assert!(diagnostics[0].message.contains("句号"));
+    }
+
+    #[test]
+    fn suggests_quoted_identifier_when_a_name_contains_a_keyword() {
+        let diagnostics = parse(
+            "错误.ranyu",
+            "定义整数变量候选数等于2、布尔变量质数标记等于假、布尔变量首次输出等于真。\n",
+        )
+        .expect_err("包含关键字的普通标识符应报错");
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].span.start.column, 32);
+        assert_eq!(
+            diagnostics[0].message,
+            "变量名称“首次输出”中包含关键字“输出”，请使用中文单引号写作‘首次输出’"
+        );
+        assert!(!diagnostics[0].message.contains("代码块末尾"));
+    }
+
+    #[test]
+    fn suggests_quoted_identifier_when_a_name_starts_with_a_keyword() {
+        let diagnostics = parse(
+            "错误.ranyu",
+            "定义整数变量候选数等于2、布尔变量质数标记等于假、布尔变量非首次输出等于真。\n",
+        )
+        .expect_err("以关键字开头的普通标识符应报错");
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].span.start.column, 30);
+        assert_eq!(
+            diagnostics[0].message,
+            "变量名称“非首次输出”中包含关键字“非”，请使用中文单引号写作‘非首次输出’"
+        );
+        assert!(!diagnostics[0].message.contains("声明后需要名称"));
+    }
+
+    #[test]
+    fn distinguishes_equal_inside_a_name_from_the_assignment_delimiter() {
+        for source in [
+            "定义布尔变量等于一等于真。\n",
+            "定义布尔变量等于一。\n",
+            "令等于一等于真。\n",
+        ] {
+            let diagnostics = parse("错误.ranyu", source).expect_err("名称中的“等于”应报错");
+            assert_eq!(diagnostics.len(), 1, "源码：{source}");
+            assert_eq!(
+                diagnostics[0].message,
+                "变量名称“等于一”中包含关键字“等于”，请使用中文单引号写作‘等于一’",
+                "源码：{source}"
+            );
+        }
     }
 
     #[test]
