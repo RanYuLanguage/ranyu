@@ -91,8 +91,8 @@ pub enum ValueType {
 
 /// 匿名函数或命名函数的主体。
 ///
-/// 每个元素对应一个由中文句号结束的代码块。续行只影响主体边界，
-/// 不需要作为执行期节点保留。
+/// 每个元素对应一个由中文句号结束的代码块。段落换行与续行标记只在
+/// 词法阶段决定主体边界，不需要作为执行期节点保留。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionBody {
     pub blocks: Vec<Block>,

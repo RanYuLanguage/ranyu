@@ -68,7 +68,7 @@ impl<'tokens> Parser<'tokens> {
         let mut items = Vec::new();
 
         while !self.at_end() {
-            if self.consume_line_end() {
+            if self.consume_paragraph_end() {
                 continue;
             }
 
@@ -103,8 +103,8 @@ impl<'tokens> Parser<'tokens> {
         let signature = self.parse_function_signature()?;
         self.expect_punctuation(Punctuation::FullStop, "函数头后必须使用中文句号“。”")?;
 
-        if self.at_line_end() || self.at_end() {
-            self.consume_line_end();
+        if self.at_paragraph_end() || self.at_end() {
+            self.consume_paragraph_end();
             let span = Span::new(start, self.previous_end());
             return Ok(Spanned::new(
                 TopLevelKind::FunctionDeclaration(signature),
@@ -183,12 +183,6 @@ impl<'tokens> Parser<'tokens> {
     }
 
     fn parse_function_body_after_header(&mut self) -> ParseResult<FunctionBody> {
-        if self.consume_continuation() {
-            self.expect_line_end("续行标记后必须立即换行")?;
-            if self.at_end() {
-                return Err(self.error_current("续行标记后需要函数体"));
-            }
-        }
         self.parse_body("函数体")
     }
 
@@ -214,13 +208,13 @@ impl<'tokens> Parser<'tokens> {
         Ok(Spanned::new(TopLevelKind::AnonymousFunction(body), span))
     }
 
-    /// 解析一个或多个由续行标记连接的物理行。
+    /// 解析一个由空白行或文件末尾结束的源码段落。
     fn parse_body(&mut self, description: &str) -> ParseResult<FunctionBody> {
         let start = self.current_span().start;
         let mut blocks = Vec::new();
 
         loop {
-            if self.at_line_end() || self.at_end() {
+            if self.at_paragraph_end() || self.at_end() {
                 return Err(self.error_current(format!("{description}不能为空")));
             }
 
@@ -228,19 +222,11 @@ impl<'tokens> Parser<'tokens> {
             blocks.push(parsed.block);
             self.expect_punctuation(Punctuation::FullStop, "代码块末尾必须使用中文句号“。”")?;
 
-            if self.consume_continuation() {
-                self.expect_line_end("续行标记后必须立即换行")?;
-                if self.at_end() {
-                    return Err(self.error_current("续行标记后需要后续代码"));
-                }
-                continue;
-            }
-
-            if self.consume_line_end() || self.at_end() {
+            if self.consume_paragraph_end() || self.at_end() {
                 break;
             }
 
-            // 同一物理行中的下一个句号代码块。
+            // 同一段落中的下一个句号代码块。
         }
 
         Ok(FunctionBody {
@@ -264,8 +250,7 @@ impl<'tokens> Parser<'tokens> {
                 break;
             }
             if (period_is_boundary && self.at_punctuation(Punctuation::FullStop))
-                || self.at_line_end()
-                || self.at_continuation()
+                || self.at_paragraph_end()
                 || self.at_end()
             {
                 break;
@@ -1131,10 +1116,10 @@ impl<'tokens> Parser<'tokens> {
     }
 
     fn synchronize_line(&mut self) {
-        while !self.at_end() && !self.at_line_end() {
+        while !self.at_end() && !self.at_paragraph_end() {
             self.advance();
         }
-        self.consume_line_end();
+        self.consume_paragraph_end();
     }
 
     fn is_branch_separator_ahead(&self) -> bool {
@@ -1200,18 +1185,14 @@ impl<'tokens> Parser<'tokens> {
     }
 
     fn is_block_end(&self) -> bool {
-        self.at_punctuation(Punctuation::FullStop)
-            || self.at_line_end()
-            || self.at_continuation()
-            || self.at_end()
+        self.at_punctuation(Punctuation::FullStop) || self.at_paragraph_end() || self.at_end()
     }
 
     fn next_is_block_end(&self) -> bool {
         matches!(
             self.next_token().kind,
             TokenKind::Punctuation(Punctuation::FullStop)
-                | TokenKind::LineEnd
-                | TokenKind::Continuation
+                | TokenKind::ParagraphEnd
                 | TokenKind::EndOfFile
         )
     }
@@ -1314,37 +1295,16 @@ impl<'tokens> Parser<'tokens> {
         }
     }
 
-    fn at_continuation(&self) -> bool {
-        matches!(self.current_token().kind, TokenKind::Continuation)
+    fn at_paragraph_end(&self) -> bool {
+        matches!(self.current_token().kind, TokenKind::ParagraphEnd)
     }
 
-    fn consume_continuation(&mut self) -> bool {
-        if self.at_continuation() {
+    fn consume_paragraph_end(&mut self) -> bool {
+        if self.at_paragraph_end() {
             self.advance();
             true
         } else {
             false
-        }
-    }
-
-    fn at_line_end(&self) -> bool {
-        matches!(self.current_token().kind, TokenKind::LineEnd)
-    }
-
-    fn consume_line_end(&mut self) -> bool {
-        if self.at_line_end() {
-            self.advance();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn expect_line_end(&mut self, message: &str) -> ParseResult<&'tokens Token> {
-        if self.at_line_end() {
-            Ok(self.advance())
-        } else {
-            Err(self.error_current(message))
         }
     }
 
@@ -1493,12 +1453,14 @@ mod tests {
     }
 
     #[test]
-    fn groups_period_blocks_and_continued_lines_into_one_anonymous_function() {
-        let program = parse_ok("定义整数变量A。令A等于1。【续】\n输出A。\n输出2。\n");
+    fn groups_paragraph_lines_and_continued_blank_lines() {
+        let program = parse_ok(
+            "定义整数变量A。\n令A等于1。\n输出A。【续】\n\n【注释：说明】\n\n输出2。\n\n输出3。\n",
+        );
         assert_eq!(program.items.len(), 2);
 
         let continued = anonymous_body(&program, 0);
-        assert_eq!(continued.blocks.len(), 3);
+        assert_eq!(continued.blocks.len(), 4);
         assert!(matches!(
             continued.blocks[0].statements[0].kind,
             StatementKind::VariableDeclaration { .. }
@@ -1517,8 +1479,8 @@ mod tests {
     #[test]
     fn distinguishes_function_declarations_definitions_and_implementations() {
         let program = parse_ok(
-            "定义函数F，参数为整数A、浮点数B，返回整数类型。\n\
-             实现函数F。返回A加1。\n\
+            "定义函数F，参数为整数A、浮点数B，返回整数类型。\n\n\
+             实现函数F。返回A加1。\n\n\
              定义函数G。输出“完成”。\n",
         );
         assert_eq!(program.items.len(), 3);
@@ -1728,8 +1690,8 @@ mod tests {
     #[test]
     fn parses_batch_variable_and_external_declarations_as_single_statements() {
         let program = parse_ok(
-            "定义整数变量A等于1、长整数变量B、字符串变量C，输出A。\n\
-             定义函数F。外界变量A、B、C，令A等于2。\n\
+            "定义整数变量A等于1、长整数变量B、字符串变量C，输出A。\n\n\
+             定义函数F。外界变量A、B、C，令A等于2。\n\n\
              如果真，则定义整数变量D、字符串变量E；输出D。\n",
         );
         let statements = &anonymous_body(&program, 0).blocks[0].statements;
@@ -1833,10 +1795,10 @@ mod tests {
     #[test]
     fn reports_missing_period_and_recovers_at_the_next_line() {
         let diagnostics =
-            parse("错误.ranyu", "输出1\n输出2\n输出3。\n").expect_err("前两行均缺少句号");
+            parse("错误.ranyu", "输出1\n\n输出2\n\n输出3。\n").expect_err("前两段均缺少句号");
         assert_eq!(diagnostics.len(), 2);
-        assert_eq!(diagnostics[0].span.start.line, 1);
-        assert_eq!(diagnostics[1].span.start.line, 2);
+        assert_eq!(diagnostics[0].span.start.line, 2);
+        assert_eq!(diagnostics[1].span.start.line, 4);
         assert!(diagnostics[0].message.contains("句号"));
     }
 

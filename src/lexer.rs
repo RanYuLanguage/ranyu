@@ -1,7 +1,10 @@
 //! 然语词法分析器。
 //!
-//! 词法规则来自 `docs/grammar.ebnf`。扫描器先整体处理字符串、引用
-//! 标识符和可嵌套注释，再识别关键字、普通标识符、字面量及标点。
+//! 词法规则来自 `docs/grammar.ebnf`。流式逻辑字符游标按需删除段内
+//! 换行、注释和续行标记，同时保留原始位置；扫描器随后识别字符串、
+//! 引用标识符、关键字、普通标识符、字面量及标点。
+
+use std::rc::Rc;
 
 use unicode_general_category::{GeneralCategory, get_general_category};
 
@@ -267,10 +270,9 @@ pub enum TokenKind {
     Integer(String),
     Float(String),
     StringLiteral(String),
-    Continuation,
     Punctuation(Punctuation),
     Operator(Operator),
-    LineEnd,
+    ParagraphEnd,
     EndOfFile,
 }
 
@@ -287,6 +289,278 @@ pub struct Token {
 /// 能发现的全部词法诊断。
 pub fn lex(file: impl Into<String>, source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     Lexer::new(file.into(), source).scan()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LogicalChar {
+    character: char,
+    start: Position,
+    end: Position,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceState {
+    Normal,
+    String,
+    StringEscape,
+    QuotedIdentifier,
+    QuotedIdentifierEscape,
+}
+
+#[derive(Clone)]
+struct PhysicalCursor<'source> {
+    source: &'source str,
+    offset: usize,
+    line: usize,
+    column: usize,
+    line_has_non_whitespace: bool,
+}
+
+impl<'source> PhysicalCursor<'source> {
+    fn new(source: &'source str) -> Self {
+        Self {
+            source,
+            offset: 0,
+            line: 1,
+            column: 1,
+            line_has_non_whitespace: false,
+        }
+    }
+
+    fn next(&mut self) -> Option<LogicalChar> {
+        loop {
+            let start = self.position();
+            if self.source.get(self.offset..)?.starts_with("\r\n")
+                || self.source.get(self.offset..)?.starts_with('\n')
+            {
+                let byte_length = if self.source[self.offset..].starts_with("\r\n") {
+                    2
+                } else {
+                    1
+                };
+                self.offset += byte_length;
+                self.line += 1;
+                self.column = 1;
+                let was_blank = !self.line_has_non_whitespace;
+                self.line_has_non_whitespace = false;
+                if was_blank {
+                    return Some(LogicalChar {
+                        character: '\n',
+                        start,
+                        end: self.position(),
+                    });
+                }
+                continue;
+            }
+
+            let character = self.source[self.offset..].chars().next()?;
+            self.offset += character.len_utf8();
+            self.column += 1;
+            self.line_has_non_whitespace |= !matches!(character, ' ' | '\t');
+            return Some(LogicalChar {
+                character,
+                start,
+                end: self.position(),
+            });
+        }
+    }
+
+    fn position(&self) -> Position {
+        Position::new(self.offset, self.line, self.column)
+    }
+}
+
+#[derive(Clone)]
+struct LogicalCursor<'source> {
+    file: Rc<str>,
+    source: &'source str,
+    physical: PhysicalCursor<'source>,
+    state: SourceState,
+    continuation: Option<Position>,
+    error: Option<Diagnostic>,
+}
+
+impl<'source> LogicalCursor<'source> {
+    fn new(file: String, source: &'source str) -> Self {
+        Self {
+            file: Rc::from(file),
+            source,
+            physical: PhysicalCursor::new(source),
+            state: SourceState::Normal,
+            continuation: None,
+            error: None,
+        }
+    }
+
+    fn next(&mut self) -> Option<LogicalChar> {
+        while self.error.is_none() {
+            if self.state == SourceState::Normal {
+                if let Some(marker) = self.matching_text(&["【续下文】", "【续】"]) {
+                    let start = self.peek_physical()?.start;
+                    let mut end = start;
+                    for _ in marker.chars() {
+                        end = self.physical.next().expect("前瞻已确认续行标记").end;
+                    }
+                    if line_tail_has_effective_content(self.source, end.offset) {
+                        self.error = Some(Diagnostic::error(
+                            self.file.as_ref(),
+                            "续行标记必须是这一行最后的有效内容",
+                            Span::new(start, end),
+                        ));
+                        return None;
+                    }
+                    self.continuation = Some(start);
+                    continue;
+                }
+
+                if self.starts_with("【注释：") {
+                    let start = self.peek_physical()?.start;
+                    self.consume_text("【注释：");
+                    let mut depth = 1usize;
+                    while let Some(item) = self.physical.next() {
+                        if item.character == '【' && self.physical_starts_with("注释：") {
+                            self.consume_physical_text("注释：");
+                            depth += 1;
+                        } else if item.character == '】' {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if depth > 0 {
+                        self.error = Some(Diagnostic::error(
+                            self.file.as_ref(),
+                            "注释未闭合，缺少“】”",
+                            Span::new(start, self.physical.position()),
+                        ));
+                        return None;
+                    }
+                    continue;
+                }
+            }
+
+            let item = match self.physical.next() {
+                Some(item) => item,
+                None => {
+                    if let Some(start) = self.continuation.take() {
+                        self.error = Some(Diagnostic::error(
+                            self.file.as_ref(),
+                            "续行标记后需要后续代码",
+                            Span::new(start, start),
+                        ));
+                    }
+                    return None;
+                }
+            };
+
+            if item.character == '\n' {
+                if self.state != SourceState::Normal || self.continuation.is_some() {
+                    continue;
+                }
+                return Some(item);
+            }
+
+            let state_before = self.state;
+            self.state = match self.state {
+                SourceState::Normal if item.character == '“' => SourceState::String,
+                SourceState::Normal if item.character == '‘' => SourceState::QuotedIdentifier,
+                SourceState::String if item.character == '【' => SourceState::StringEscape,
+                SourceState::StringEscape if item.character == '】' => SourceState::String,
+                SourceState::String if item.character == '”' => SourceState::Normal,
+                SourceState::QuotedIdentifier if item.character == '【' => {
+                    SourceState::QuotedIdentifierEscape
+                }
+                SourceState::QuotedIdentifierEscape if item.character == '】' => {
+                    SourceState::QuotedIdentifier
+                }
+                SourceState::QuotedIdentifier if item.character == '’' => SourceState::Normal,
+                other => other,
+            };
+            if self.continuation.is_some()
+                && state_before == SourceState::Normal
+                && !item.character.is_whitespace()
+            {
+                self.continuation = None;
+            }
+            return Some(item);
+        }
+        None
+    }
+
+    fn starts_with(&self, text: &str) -> bool {
+        let mut probe = self.clone();
+        text.chars().all(|expected| {
+            probe
+                .physical
+                .next()
+                .is_some_and(|item| item.character == expected)
+        })
+    }
+
+    fn physical_starts_with(&self, text: &str) -> bool {
+        let mut probe = self.physical.clone();
+        text.chars()
+            .all(|expected| probe.next().is_some_and(|item| item.character == expected))
+    }
+
+    fn matching_text<'text>(&self, choices: &'text [&str]) -> Option<&'text str> {
+        choices.iter().copied().find(|text| self.starts_with(text))
+    }
+
+    fn consume_text(&mut self, text: &str) {
+        for _ in text.chars() {
+            self.physical.next().expect("前瞻已确认文本");
+        }
+    }
+
+    fn consume_physical_text(&mut self, text: &str) {
+        for _ in text.chars() {
+            self.physical.next().expect("前瞻已确认文本");
+        }
+    }
+
+    fn peek_physical(&self) -> Option<LogicalChar> {
+        self.physical.clone().next()
+    }
+
+    fn position(&self) -> Position {
+        self.physical.position()
+    }
+}
+
+fn line_tail_has_effective_content(source: &str, mut offset: usize) -> bool {
+    while offset < source.len() {
+        if source[offset..].starts_with('\n') || source[offset..].starts_with("\r\n") {
+            return false;
+        }
+        if source[offset..].starts_with("【注释：") {
+            let mut depth = 1usize;
+            offset += "【注释：".len();
+            while offset < source.len() && depth > 0 {
+                if source[offset..].starts_with('\n') || source[offset..].starts_with("\r\n") {
+                    return false;
+                }
+                if source[offset..].starts_with("【注释：") {
+                    depth += 1;
+                    offset += "【注释：".len();
+                } else {
+                    let character = source[offset..].chars().next().expect("尚未到达末尾");
+                    if character == '】' {
+                        depth -= 1;
+                    }
+                    offset += character.len_utf8();
+                }
+            }
+            continue;
+        }
+        let character = source[offset..].chars().next().expect("尚未到达末尾");
+        if !matches!(character, ' ' | '\t') {
+            return true;
+        }
+        offset += character.len_utf8();
+    }
+    false
 }
 
 const BRACKET_ESCAPES: [(&str, &str); 20] = [
@@ -319,12 +593,31 @@ pub(crate) fn decode_bracket_escape(source: &str) -> Option<(&'static str, &'sta
         .copied()
 }
 
+#[derive(Default)]
+struct TokenBuffer {
+    text: String,
+    starts: Vec<Position>,
+    ends: Vec<Position>,
+}
+
+impl TokenBuffer {
+    fn push(&mut self, item: LogicalChar) {
+        let byte_length = item.character.len_utf8();
+        self.text.push(item.character);
+        self.starts
+            .extend(std::iter::repeat_n(item.start, byte_length));
+        self.ends.extend(std::iter::repeat_n(item.end, byte_length));
+    }
+
+    fn span_at(&self, offset: usize) -> Span {
+        Span::new(self.starts[offset], self.ends[offset])
+    }
+}
+
 struct Lexer<'source> {
     file: String,
-    source: &'source str,
-    offset: usize,
-    line: usize,
-    column: usize,
+    cursor: LogicalCursor<'source>,
+    previous_end: Position,
     tokens: Vec<Token>,
     diagnostics: Vec<Diagnostic>,
     index_group_style: Option<bool>, // true 表示半角，false 表示中文全角
@@ -334,11 +627,9 @@ struct Lexer<'source> {
 impl<'source> Lexer<'source> {
     fn new(file: String, source: &'source str) -> Self {
         Self {
+            cursor: LogicalCursor::new(file.clone(), source),
             file,
-            source,
-            offset: 0,
-            line: 1,
-            column: 1,
+            previous_end: Position::new(0, 1, 1),
             tokens: Vec::new(),
             diagnostics: Vec::new(),
             index_group_style: None,
@@ -348,11 +639,6 @@ impl<'source> Lexer<'source> {
 
     fn scan(mut self) -> Result<Vec<Token>, Vec<Diagnostic>> {
         while !self.is_at_end() {
-            if self.starts_with("【注释：") {
-                self.scan_comment();
-                continue;
-            }
-
             let Some(character) = self.peek() else {
                 break;
             };
@@ -360,8 +646,7 @@ impl<'source> Lexer<'source> {
                 ' ' | '\t' => {
                     self.advance();
                 }
-                '\n' => self.scan_line_end(1),
-                '\r' if self.starts_with("\r\n") => self.scan_line_end(2),
+                '\n' => self.scan_paragraph_end(),
                 '“' => self.scan_string(),
                 '‘' => self.scan_quoted_identifier(),
                 '0'..='9' => self.scan_number(),
@@ -380,7 +665,7 @@ impl<'source> Lexer<'source> {
                 }
                 ',' => self.scan_invalid_character(),
                 '…' if self.starts_with("……") => {
-                    self.fixed_token("……".len(), TokenKind::Punctuation(Punctuation::Ellipsis));
+                    self.fixed_token("……", TokenKind::Punctuation(Punctuation::Ellipsis));
                 }
                 '(' => {
                     if self.index_group_style.is_some() {
@@ -440,25 +725,19 @@ impl<'source> Lexer<'source> {
                 '/' => self.single_char(TokenKind::Operator(Operator::Divide)),
                 '%' => self.single_char(TokenKind::Operator(Operator::Remainder)),
                 '=' if self.starts_with("==") => {
-                    self.fixed_token(2, TokenKind::Operator(Operator::Equal));
+                    self.fixed_token("==", TokenKind::Operator(Operator::Equal));
                 }
                 '!' if self.starts_with("!=") => {
-                    self.fixed_token(2, TokenKind::Operator(Operator::NotEqual));
+                    self.fixed_token("!=", TokenKind::Operator(Operator::NotEqual));
                 }
                 '>' if self.starts_with(">=") => {
-                    self.fixed_token(2, TokenKind::Operator(Operator::GreaterEqual));
+                    self.fixed_token(">=", TokenKind::Operator(Operator::GreaterEqual));
                 }
                 '<' if self.starts_with("<=") => {
-                    self.fixed_token(2, TokenKind::Operator(Operator::LessEqual));
+                    self.fixed_token("<=", TokenKind::Operator(Operator::LessEqual));
                 }
                 '>' => self.single_char(TokenKind::Operator(Operator::Greater)),
                 '<' => self.single_char(TokenKind::Operator(Operator::Less)),
-                _ if self.starts_with("【续下文】") => {
-                    self.fixed_token("【续下文】".len(), TokenKind::Continuation);
-                }
-                _ if self.starts_with("【续】") => {
-                    self.fixed_token("【续】".len(), TokenKind::Continuation);
-                }
                 _ if self.match_keyword().is_some() => self.scan_keyword(),
                 '_' => self.scan_identifier(),
                 _ if character.is_alphabetic() => self.scan_identifier(),
@@ -466,7 +745,11 @@ impl<'source> Lexer<'source> {
             }
         }
 
-        let position = self.position();
+        while self.cursor.next().is_some() {}
+        if let Some(diagnostic) = self.cursor.error.take() {
+            self.diagnostics.push(diagnostic);
+        }
+        let position = self.cursor.position();
         self.tokens.push(Token {
             kind: TokenKind::EndOfFile,
             span: Span::new(position, position),
@@ -479,77 +762,48 @@ impl<'source> Lexer<'source> {
         }
     }
 
-    fn scan_comment(&mut self) {
+    fn scan_paragraph_end(&mut self) {
         let start = self.position();
-        self.consume_text("【注释：");
-        let mut depth = 1usize;
-
-        while !self.is_at_end() {
-            if self.starts_with("【注释：") {
-                self.consume_text("【注释：");
-                depth += 1;
-            } else if self.starts_with("】") {
-                self.advance();
-                depth -= 1;
-                if depth == 0 {
-                    return;
-                }
-            } else {
-                self.advance();
-            }
-        }
-
-        self.error_from(start, "注释未闭合，缺少“】”");
-    }
-
-    fn scan_line_end(&mut self, byte_length: usize) {
-        let start = self.position();
-        if byte_length == 2 {
-            self.offset += 2;
-            self.line += 1;
-            self.column = 1;
-        } else {
-            self.advance();
-        }
-        self.push(TokenKind::LineEnd, start);
+        self.advance();
+        self.push(TokenKind::ParagraphEnd, start);
     }
 
     fn scan_string(&mut self) {
         let start = self.position();
         self.advance();
-        let content_start = self.offset;
+        let mut content = TokenBuffer::default();
 
         while let Some(character) = self.peek() {
             if character == '【' {
-                if let Some((sequence, _)) = decode_bracket_escape(&self.source[self.offset..]) {
-                    self.consume_text(sequence);
+                if let Some((sequence, _)) = self.matching_bracket_escape() {
+                    self.consume_into(sequence, &mut content);
                 } else {
-                    self.error_at_offset(self.offset, "无效或未闭合的方括号转义");
+                    let error_start = self.position();
                     self.advance();
+                    self.error_from(error_start, "无效或未闭合的方括号转义");
                 }
                 continue;
             }
 
             match character {
                 '”' => {
-                    let content = self.source[content_start..self.offset].to_owned();
                     self.advance();
                     if let Some((relative_offset, message)) =
-                        validate_string_interpolations(&content)
+                        validate_string_interpolations(&content.text)
                     {
-                        let error_offset = content_start + relative_offset;
-                        self.error_at_offset(error_offset, message);
+                        self.diagnostics.push(Diagnostic::error(
+                            self.file.clone(),
+                            message,
+                            content.span_at(relative_offset),
+                        ));
                     } else {
-                        self.push(TokenKind::StringLiteral(content), start);
+                        self.push(TokenKind::StringLiteral(content.text), start);
                     }
                     return;
                 }
-                '\n' | '\r' => {
-                    self.error_from(start, "字符串字面量不能跨行，缺少右双引号“””");
-                    return;
-                }
                 _ => {
-                    self.advance();
+                    let item = self.advance_item().expect("循环中已确认字符存在");
+                    content.push(item);
                 }
             }
         }
@@ -576,9 +830,7 @@ impl<'source> Lexer<'source> {
                 }
                 '【' => {
                     let escape_start = self.position();
-                    if let Some((sequence, decoded)) =
-                        decode_bracket_escape(&self.source[self.offset..])
-                    {
+                    if let Some((sequence, decoded)) = self.matching_bracket_escape() {
                         self.consume_text(sequence);
                         value.push_str(decoded);
                         has_content = true;
@@ -606,32 +858,29 @@ impl<'source> Lexer<'source> {
 
     fn scan_number(&mut self) {
         let start = self.position();
-        let start_offset = self.offset;
+        let mut lexeme = String::new();
         while self
             .peek()
             .is_some_and(|character| character.is_ascii_digit())
         {
-            self.advance();
+            lexeme.push(self.advance().expect("循环中已确认数字"));
         }
 
-        let is_float = self.starts_with(".")
+        let is_float = self.nth_character(0) == Some('.')
             && self
-                .source
-                .get(self.offset + 1..)
-                .and_then(|remaining| remaining.chars().next())
+                .nth_character(1)
                 .is_some_and(|character| character.is_ascii_digit());
 
         if is_float {
-            self.advance();
+            lexeme.push(self.advance().expect("前瞻已确认小数点"));
             while self
                 .peek()
                 .is_some_and(|character| character.is_ascii_digit())
             {
-                self.advance();
+                lexeme.push(self.advance().expect("循环中已确认数字"));
             }
         }
 
-        let lexeme = self.source[start_offset..self.offset].to_owned();
         let kind = if is_float {
             TokenKind::Float(lexeme)
         } else {
@@ -649,8 +898,8 @@ impl<'source> Lexer<'source> {
 
     fn scan_identifier(&mut self) {
         let start = self.position();
-        let start_offset = self.offset;
-        self.advance();
+        let mut value = String::new();
+        value.push(self.advance().expect("调用时尚未到达文件末尾"));
 
         while let Some(character) = self.peek() {
             if self.match_keyword().is_some() {
@@ -660,13 +909,12 @@ impl<'source> Lexer<'source> {
                 || character.is_alphabetic()
                 || get_general_category(character) == GeneralCategory::DecimalNumber
             {
-                self.advance();
+                value.push(self.advance().expect("循环中已确认字符存在"));
             } else {
                 break;
             }
         }
 
-        let value = self.source[start_offset..self.offset].to_owned();
         self.push(TokenKind::Identifier(value), start);
     }
 
@@ -706,50 +954,47 @@ impl<'source> Lexer<'source> {
         self.push(kind, start);
     }
 
-    fn fixed_token(&mut self, byte_length: usize, kind: TokenKind) {
+    fn fixed_token(&mut self, text: &str, kind: TokenKind) {
         let start = self.position();
-        let end = self.offset + byte_length;
-        while self.offset < end {
-            self.advance();
-        }
+        self.consume_text(text);
         self.push(kind, start);
     }
 
     fn consume_text(&mut self, text: &str) {
-        let end = self.offset + text.len();
-        while self.offset < end {
+        for _ in text.chars() {
             self.advance();
         }
     }
 
-    fn advance(&mut self) -> Option<char> {
-        let character = self.peek()?;
-        self.offset += character.len_utf8();
-        if character == '\n' {
-            self.line += 1;
-            self.column = 1;
-        } else {
-            self.column += 1;
+    fn consume_into(&mut self, text: &str, buffer: &mut TokenBuffer) {
+        for _ in text.chars() {
+            buffer.push(self.advance_item().expect("前瞻已确认文本"));
         }
-        Some(character)
+    }
+
+    fn advance(&mut self) -> Option<char> {
+        self.advance_item().map(|item| item.character)
     }
 
     fn peek(&self) -> Option<char> {
-        self.source.get(self.offset..)?.chars().next()
+        self.cursor.clone().next().map(|item| item.character)
     }
 
     fn starts_with(&self, text: &str) -> bool {
-        self.source
-            .get(self.offset..)
-            .is_some_and(|remaining| remaining.starts_with(text))
+        let mut probe = self.cursor.clone();
+        text.chars()
+            .all(|expected| probe.next().is_some_and(|item| item.character == expected))
     }
 
     fn is_at_end(&self) -> bool {
-        self.offset == self.source.len()
+        self.peek().is_none()
     }
 
     fn position(&self) -> Position {
-        Position::new(self.offset, self.line, self.column)
+        self.cursor
+            .clone()
+            .next()
+            .map_or_else(|| self.cursor.position(), |item| item.start)
     }
 
     fn push(&mut self, kind: TokenKind, start: Position) {
@@ -767,7 +1012,7 @@ impl<'source> Lexer<'source> {
         }
         self.tokens.push(Token {
             kind,
-            span: Span::new(start, self.position()),
+            span: Span::new(start, self.previous_end),
         });
     }
 
@@ -775,23 +1020,29 @@ impl<'source> Lexer<'source> {
         self.diagnostics.push(Diagnostic::error(
             self.file.clone(),
             message,
-            Span::new(start, self.position()),
+            Span::new(start, self.previous_end),
         ));
     }
 
-    fn error_at_offset(&mut self, offset: usize, message: impl Into<String>) {
-        let start = position_at(self.source, offset);
-        let end_offset = self
-            .source
-            .get(offset..)
-            .and_then(|remaining| remaining.chars().next())
-            .map_or(offset, |character| offset + character.len_utf8());
-        let end = position_at(self.source, end_offset);
-        self.diagnostics.push(Diagnostic::error(
-            self.file.clone(),
-            message,
-            Span::new(start, end),
-        ));
+    fn advance_item(&mut self) -> Option<LogicalChar> {
+        let item = self.cursor.next()?;
+        self.previous_end = item.end;
+        Some(item)
+    }
+
+    fn nth_character(&self, index: usize) -> Option<char> {
+        let mut probe = self.cursor.clone();
+        (0..=index)
+            .filter_map(|_| probe.next())
+            .last()
+            .map(|item| item.character)
+    }
+
+    fn matching_bracket_escape(&self) -> Option<(&'static str, &'static str)> {
+        BRACKET_ESCAPES
+            .iter()
+            .find(|(sequence, _)| self.starts_with(sequence))
+            .copied()
     }
 }
 
@@ -923,20 +1174,6 @@ fn is_valid_ordinary_identifier(identifier: &str) -> bool {
         .any(|keyword| identifier.contains(keyword.lexeme()))
 }
 
-fn position_at(source: &str, target_offset: usize) -> Position {
-    let mut position = Position::new(0, 1, 1);
-    for character in source[..target_offset].chars() {
-        position.offset += character.len_utf8();
-        if character == '\n' {
-            position.line += 1;
-            position.column = 1;
-        } else {
-            position.column += 1;
-        }
-    }
-    position
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,13 +1195,12 @@ mod tests {
                 &TokenKind::Keyword(Keyword::Output),
                 &TokenKind::StringLiteral("你好".to_owned()),
                 &TokenKind::Punctuation(Punctuation::FullStop),
-                &TokenKind::LineEnd,
                 &TokenKind::EndOfFile,
             ]
         );
         assert_eq!(tokens[1].span.start.column, 3);
         assert_eq!(tokens[2].span.start.column, 7);
-        assert_eq!(tokens[4].span.start, Position::new(22, 2, 1));
+        assert_eq!(tokens[3].span.start, Position::new(22, 2, 1));
     }
 
     #[test]
@@ -1016,14 +1252,13 @@ mod tests {
                 TokenKind::Keyword(Keyword::Output),
                 TokenKind::Identifier("A".to_owned()),
                 TokenKind::Punctuation(Punctuation::FullStop),
-                TokenKind::LineEnd,
                 TokenKind::EndOfFile,
             ]
         );
     }
 
     #[test]
-    fn decodes_bracket_escapes_in_quoted_identifier_and_suppresses_line_end() {
+    fn decodes_bracket_escapes_in_quoted_identifier_and_suppresses_paragraph_end() {
         assert_eq!(
             kinds("‘甲【右单引号】【左单引号】【左方括号】【右方括号】【换行】【制表】乙\\’"),
             vec![
@@ -1034,17 +1269,74 @@ mod tests {
     }
 
     #[test]
-    fn accepts_unicode_identifier_characters_and_continuations() {
+    fn concatenates_across_lines_and_continuations() {
         assert_eq!(
-            kinds("_甲乙٢。【续下文】\r\n"),
+            kinds("_甲\n乙٢。\n\n输出1。【续下文】\r\n\r\n【注释：说明】\r\n\r\n输出2。"),
             vec![
                 TokenKind::Identifier("_甲乙٢".to_owned()),
                 TokenKind::Punctuation(Punctuation::FullStop),
-                TokenKind::Continuation,
-                TokenKind::LineEnd,
+                TokenKind::ParagraphEnd,
+                TokenKind::Keyword(Keyword::Output),
+                TokenKind::Integer("1".to_owned()),
+                TokenKind::Punctuation(Punctuation::FullStop),
+                TokenKind::Keyword(Keyword::Output),
+                TokenKind::Integer("2".to_owned()),
+                TokenKind::Punctuation(Punctuation::FullStop),
                 TokenKind::EndOfFile,
             ]
         );
+
+        assert_eq!(
+            kinds("定【续】\n\n【注释：说明】\n\n义整数变量A。"),
+            vec![
+                TokenKind::Keyword(Keyword::Define),
+                TokenKind::Keyword(Keyword::IntegerType),
+                TokenKind::Keyword(Keyword::Variable),
+                TokenKind::Identifier("A".to_owned()),
+                TokenKind::Punctuation(Punctuation::FullStop),
+                TokenKind::EndOfFile,
+            ]
+        );
+    }
+
+    #[test]
+    fn concatenates_tokens_and_atomic_contents_across_lines() {
+        assert_eq!(
+            kinds(
+                "定\n义整数变量结果等于12\n34。输出“你\n好【\n”】”。输出‘甲\n乙【右单引\n号】’。",
+            ),
+            vec![
+                TokenKind::Keyword(Keyword::Define),
+                TokenKind::Keyword(Keyword::IntegerType),
+                TokenKind::Keyword(Keyword::Variable),
+                TokenKind::Identifier("结果".to_owned()),
+                TokenKind::Keyword(Keyword::Equal),
+                TokenKind::Integer("1234".to_owned()),
+                TokenKind::Punctuation(Punctuation::FullStop),
+                TokenKind::Keyword(Keyword::Output),
+                TokenKind::StringLiteral("你好【”】".to_owned()),
+                TokenKind::Punctuation(Punctuation::FullStop),
+                TokenKind::Keyword(Keyword::Output),
+                TokenKind::QuotedIdentifier("甲乙’".to_owned()),
+                TokenKind::Punctuation(Punctuation::FullStop),
+                TokenKind::EndOfFile,
+            ]
+        );
+
+        let tokens = lex("位置.ranyu", "输出1。\n输\n出2。").expect("跨行源码应合法");
+        assert_eq!(tokens[3].span.start, Position::new(11, 2, 1));
+        assert_eq!(tokens[3].span.end.line, 3);
+    }
+
+    #[test]
+    fn continuation_must_be_last_and_must_reach_code() {
+        let trailing =
+            lex("错误.ranyu", "输出1。【续】输出2。").expect_err("续行标记后同一行不能再有代码");
+        assert!(trailing[0].message.contains("最后的有效内容"));
+
+        let dangling = lex("错误.ranyu", "输出1。【续】\n\n【注释：只有说明】\n")
+            .expect_err("续行标记最终必须接到代码");
+        assert!(dangling[0].message.contains("后续代码"));
     }
 
     #[test]
@@ -1182,10 +1474,17 @@ mod tests {
     }
 
     #[test]
-    fn every_physical_line_end_outside_atomic_tokens_becomes_a_token() {
+    fn only_blank_lines_become_paragraph_ends() {
         assert_eq!(
-            kinds("\n\r\n"),
-            vec![TokenKind::LineEnd, TokenKind::LineEnd, TokenKind::EndOfFile,]
+            kinds("输出\n1。\n\n\r\n"),
+            vec![
+                TokenKind::Keyword(Keyword::Output),
+                TokenKind::Integer("1".to_owned()),
+                TokenKind::Punctuation(Punctuation::FullStop),
+                TokenKind::ParagraphEnd,
+                TokenKind::ParagraphEnd,
+                TokenKind::EndOfFile,
+            ]
         );
     }
 

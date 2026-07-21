@@ -1273,13 +1273,13 @@ mod tests {
 
     #[test]
     fn checks_batch_declarations_from_left_to_right() {
-        let source = "定义整数变量A等于1、长整数变量B等于A加1、字符串变量C。\n\
+        let source = "定义整数变量A等于1、长整数变量B等于A加1、字符串变量C。\n\n\
                       定义函数F。外界变量A、B、C，令A等于2。\n";
         let program = parser::parse("a", source).expect("批量声明语法应合法");
         analyze("a", program).expect("后项应能引用同批中已声明的前项");
 
         let errors = diagnostics(
-            "定义整数变量A。\n\
+            "定义整数变量A。\n\n\
              定义函数F。外界变量A、不存在。\n",
         );
         assert!(
@@ -1303,8 +1303,8 @@ mod tests {
     #[test]
     fn checks_loop_control_and_external_write_permissions() {
         let errors = diagnostics(
-            "定义整数变量A。\n\
-             跳出循环。\n\
+            "定义整数变量A。\n\n\
+             跳出循环。\n\n\
              定义函数F。令A等于1。\n",
         );
         assert!(
@@ -1322,9 +1322,9 @@ mod tests {
     #[test]
     fn checks_function_returns_and_call_contracts() {
         let errors = diagnostics(
-            "定义函数缺失，返回整数类型。如果真，则返回1，否则，输出“无”。\n\
-             定义函数无值。返回1。\n\
-             定义函数未实现。\n\
+            "定义函数缺失，返回整数类型。如果真，则返回1，否则，输出“无”。\n\n\
+             定义函数无值。返回1。\n\n\
+             定义函数未实现。\n\n\
              调用函数未实现。\n",
         );
         assert!(
@@ -1346,9 +1346,9 @@ mod tests {
 
     #[test]
     fn allows_declared_function_to_be_implemented_after_its_call_site() {
-        let source = "定义函数F，返回整数类型。\n\
-                      定义整数变量A。\n\
-                      调用函数F，赋值给A。\n\
+        let source = "定义函数F，返回整数类型。\n\n\
+                      定义整数变量A。\n\n\
+                      调用函数F，赋值给A。\n\n\
                       实现函数F。返回1。\n";
         let program = parser::parse("a", source).expect("语法应合法");
         analyze("a", program).expect("后置实现应通过检查");
@@ -1357,9 +1357,9 @@ mod tests {
     #[test]
     fn rejects_function_use_before_declaration_and_duplicate_implementation() {
         let errors = diagnostics(
-            "调用函数F。\n\
-             定义函数F。\n\
-             实现函数F。输出1。\n\
+            "调用函数F。\n\n\
+             定义函数F。\n\n\
+             实现函数F。输出1。\n\n\
              实现函数F。输出2。\n",
         );
         assert!(
@@ -1376,10 +1376,10 @@ mod tests {
 
     #[test]
     fn permits_redeclaration_after_deletion() {
-        let source = "定义函数F。输出1。\n\
-                      删除函数F。\n\
-                      定义函数F。输出2。\n\
-                      调用函数F。\n\
+        let source = "定义函数F。输出1。\n\n\
+                      删除函数F。\n\n\
+                      定义函数F。输出2。\n\n\
+                      调用函数F。\n\n\
                       定义整数变量A，删除变量A，定义字符串变量A。\n";
         let program = parser::parse("a", source).expect("语法应合法");
         analyze("a", program).expect("删除后的同名声明应合法");
@@ -1398,11 +1398,11 @@ mod tests {
     #[test]
     fn rejects_constant_mutation_and_invalid_constant_lengths() {
         let errors = diagnostics(
-            "定义整数常量N等于2。\n\
-             令N等于3。\n\
-             定义整数变量M等于2。\n\
-             定义长度为M的整数数组A。\n\
-             定义长整数常量L等于2。\n\
+            "定义整数常量N等于2。\n\n\
+             令N等于3。\n\n\
+             定义整数变量M等于2。\n\n\
+             定义长度为M的整数数组A。\n\n\
+             定义长整数常量L等于2。\n\n\
              定义长度为L的整数数组B。\n",
         );
         assert!(

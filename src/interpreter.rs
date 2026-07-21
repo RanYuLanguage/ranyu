@@ -1105,11 +1105,11 @@ mod tests {
     #[test]
     fn initializes_indexes_fills_and_copies_arrays() {
         let result = run_ok(
-            "定义长度为2、3的2维整数数组A。\n\
-             令A等于（（1、2、3）、（4、5、6））。\n\
-             定义长度为2、3的2维整数数组B，每个元素都是0。\n\
-             令B等于A。\n\
-             令B中下标为（1）的每个元素都等于9。\n\
+            "定义长度为2、3的2维整数数组A。\n\n\
+             令A等于（（1、2、3）、（4、5、6））。\n\n\
+             定义长度为2、3的2维整数数组B，每个元素都是0。\n\n\
+             令B等于A。\n\n\
+             令B中下标为（1）的每个元素都等于9。\n\n\
              输出A中下标为（1，2）的元素、B中下标为(1,2)的元素、B中下标为（2，3）的元素。\n",
         );
         assert_eq!(result.output, "296");
@@ -1118,8 +1118,8 @@ mod tests {
     #[test]
     fn generates_integer_arithmetic_array_initializers() {
         let result = run_ok(
-            "定义长度为5的整数数组A。\n\
-             令A等于1、3、……、9。\n\
+            "定义长度为5的整数数组A。\n\n\
+             令A等于1、3、……、9。\n\n\
              输出A中下标为（1）的元素、A中下标为（5）的元素。\n",
         );
         assert_eq!(result.output, "19");
@@ -1128,9 +1128,9 @@ mod tests {
     #[test]
     fn returns_and_saves_copied_subarrays() {
         let result = run_ok(
-            "定义函数取行，返回长度为3的整数数组类型。定义长度为2、3的2维整数数组M，令M等于1、2、3、4、5、6，返回M中下标为（2）的元素。\n\
-             定义长度为3的整数数组R。\n\
-             调用函数取行，赋值给R。\n\
+            "定义函数取行，返回长度为3的整数数组类型。定义长度为2、3的2维整数数组M，令M等于1、2、3、4、5、6，返回M中下标为（2）的元素。\n\n\
+             定义长度为3的整数数组R。\n\n\
+             调用函数取行，赋值给R。\n\n\
              输出R中下标为（1）的元素、R中下标为（3）的元素。\n",
         );
         assert_eq!(result.output, "46");
@@ -1164,8 +1164,8 @@ mod tests {
     #[test]
     fn executes_arithmetic_condition_loop_and_interpolation() {
         let result = run_ok(
-            "定义整数变量A等于1，A增加2。\n\
-             当A小于5时，循环：A自增。\n\
+            "定义整数变量A等于1，A增加2。\n\n\
+             当A小于5时，循环：A自增。\n\n\
              如果A等于5，则输出“结果《A》【换行】”，否则，输出“错误【换行】”。\n",
         );
         assert_eq!(result.output, "结果5\n");
@@ -1176,9 +1176,9 @@ mod tests {
     fn executes_named_function_with_local_scope_and_return_value() {
         let result = run_ok(
             "定义函数求和，参数为整数A、整数B，返回整数类型。\
-             定义整数变量结果等于A加B，返回结果。\n\
-             定义整数变量结果。\n\
-             调用函数求和，参数为2、3，赋值给结果。\n\
+             定义整数变量结果等于A加B，返回结果。\n\n\
+             定义整数变量结果。\n\n\
+             调用函数求和，参数为2、3，赋值给结果。\n\n\
              输出“《结果》【换行】”。\n",
         );
         assert_eq!(result.output, "5\n");
@@ -1189,9 +1189,9 @@ mod tests {
         let result = run_ok(
             "定义函数计数，参数为整数N，返回整数类型。\
              如果N等于0，则返回0；定义整数变量下一个等于N减1，\
-             调用函数计数，参数为下一个，赋值给下一个，返回下一个加1。\n\
-             定义整数变量结果。\n\
-             调用函数计数，参数为4，赋值给结果。\n\
+             调用函数计数，参数为下一个，赋值给下一个，返回下一个加1。\n\n\
+             定义整数变量结果。\n\n\
+             调用函数计数，参数为4，赋值给结果。\n\n\
              输出“《结果》【换行】”。\n",
         );
         assert_eq!(result.output, "4\n");
@@ -1200,9 +1200,9 @@ mod tests {
     #[test]
     fn supports_break_continue_and_short_circuit_logic() {
         let result = run_ok(
-            "定义整数变量i等于0。\n\
+            "定义整数变量i等于0。\n\n\
              当i小于5时，循环：i自增，如果i等于2，则继续循环；\
-             如果i等于4，则跳出循环；输出“《i》【换行】”。\n\
+             如果i等于4，则跳出循环；输出“《i》【换行】”。\n\n\
              如果假并且1除以0等于0，则输出“错误【换行】”，否则，输出“完成【换行】”。\n",
         );
         assert_eq!(result.output, "1\n3\n完成\n");
@@ -1211,11 +1211,11 @@ mod tests {
     #[test]
     fn modifies_external_variable_but_preserves_shadowing_local() {
         let result = run_ok(
-            "定义整数变量A等于1。\n\
-             定义函数改。外界变量A。令A等于2。\n\
-             定义函数影。定义整数变量A等于9，输出“《A》【换行】”。\n\
-             调用函数改。\n\
-             调用函数影。\n\
+            "定义整数变量A等于1。\n\n\
+             定义函数改。外界变量A。令A等于2。\n\n\
+             定义函数影。定义整数变量A等于9，输出“《A》【换行】”。\n\n\
+             调用函数改。\n\n\
+             调用函数影。\n\n\
              输出“《A》【换行】”。\n",
         );
         assert_eq!(result.output, "9\n2\n");
@@ -1224,9 +1224,9 @@ mod tests {
     #[test]
     fn executes_batch_variable_and_external_declarations() {
         let result = run_ok(
-            "定义整数变量A等于1、长整数变量B等于A加1、字符串变量C等于“初始”。\n\
-             定义函数改。外界变量A、B、C，A增加2，B增加3，令C等于“完成”。\n\
-             调用函数改。\n\
+            "定义整数变量A等于1、长整数变量B等于A加1、字符串变量C等于“初始”。\n\n\
+             定义函数改。外界变量A、B、C，A增加2，B增加3，令C等于“完成”。\n\n\
+             调用函数改。\n\n\
              输出“《A》，《B》，《C》【换行】”。\n",
         );
         assert_eq!(result.output, "3，5，完成\n");
@@ -1235,11 +1235,11 @@ mod tests {
     #[test]
     fn batch_declaration_executes_like_separate_declarations() {
         let batch = run_ok(
-            "定义整数变量A等于1、长整数变量B等于A加1、字符串变量C。\n\
+            "定义整数变量A等于1、长整数变量B等于A加1、字符串变量C。\n\n\
              输出“《A》，《B》，《C》结束【换行】”。\n",
         );
         let separate = run_ok(
-            "定义整数变量A等于1，定义长整数变量B等于A加1，定义字符串变量C。\n\
+            "定义整数变量A等于1，定义长整数变量B等于A加1，定义字符串变量C。\n\n\
              输出“《A》，《B》，《C》结束【换行】”。\n",
         );
         assert_eq!(batch, separate);
@@ -1249,10 +1249,10 @@ mod tests {
     #[test]
     fn binds_calls_to_redeclaration_after_function_deletion() {
         let result = run_ok(
-            "定义函数F。输出“1【换行】”。\n\
-             调用函数F。\n\
-             删除函数F。\n\
-             定义函数F。输出“2【换行】”。\n\
+            "定义函数F。输出“1【换行】”。\n\n\
+             调用函数F。\n\n\
+             删除函数F。\n\n\
+             定义函数F。输出“2【换行】”。\n\n\
              调用函数F。\n",
         );
         assert_eq!(result.output, "1\n2\n");
@@ -1274,9 +1274,9 @@ mod tests {
     #[test]
     fn output_items_are_equivalent_to_string_interpolation() {
         let result = run_ok(
-            "定义整数变量A等于7。\n\
-             输出“变量A的值为”、A、“。【换行】”。\n\
-             输出：“变量A的值为”、A、“。【换行】”。\n\
+            "定义整数变量A等于7。\n\n\
+             输出“变量A的值为”、A、“。【换行】”。\n\n\
+             输出：“变量A的值为”、A、“。【换行】”。\n\n\
              输出“变量A的值为《A》。【换行】”。\n",
         );
         assert_eq!(
@@ -1302,8 +1302,8 @@ mod tests {
     #[test]
     fn distinguishes_integer_and_long_integer_ranges() {
         let result = run_ok(
-            "定义整数变量A等于2147483647。\n\
-             定义长整数变量B等于2147483648。\n\
+            "定义整数变量A等于2147483647。\n\n\
+             定义长整数变量B等于2147483648。\n\n\
              令B等于B加1，输出A，输出“【换行】”，输出B，输出“【换行】”。\n",
         );
         assert_eq!(result.output, "2147483647\n2147483649\n");
@@ -1319,8 +1319,8 @@ mod tests {
     #[test]
     fn uses_integer_constants_in_expressions_and_array_lengths() {
         let result = run_ok(
-            "定义整数常量基数等于2、整数常量长度等于基数乘以3。\n\
-             定义长度为长度的整数数组A，每个元素都是7。\n\
+            "定义整数常量基数等于2、整数常量长度等于基数乘以3。\n\n\
+             定义长度为长度的整数数组A，每个元素都是7。\n\n\
              输出A中下标为（6）的元素。\n",
         );
         assert_eq!(result.output, "7");
