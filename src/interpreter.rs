@@ -3,12 +3,13 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io::{self, BufRead, Cursor, Write};
 
 use crate::{
     ast::{
         AdjustOperator, ArrayInitializer, BinaryOperator, Block, CallArgumentKind, Conditional,
-        Expression, ExpressionKind, FunctionBody, FunctionCall, Identifier, Literal, Statement,
-        StatementKind, StepOperator, StringPart, TopLevelKind, UnaryOperator, ValueType,
+        Expression, ExpressionKind, FunctionBody, FunctionCall, Identifier, InputTarget, Literal,
+        Statement, StatementKind, StepOperator, StringPart, TopLevelKind, UnaryOperator, ValueType,
     },
     diagnostic::{Diagnostic, Span},
     semantic::{CheckedProgram, FunctionId},
@@ -78,21 +79,40 @@ enum Flow {
 
 /// 执行一份已经通过语义检查的程序。
 pub fn interpret(program: &CheckedProgram) -> Result<ExecutionResult, Diagnostic> {
-    Interpreter::new(program).execute()
+    let mut input = Cursor::new(Vec::<u8>::new());
+    let mut output = io::sink();
+    interpret_with_io(program, &mut input, &mut output)
 }
 
-struct Interpreter<'program> {
+/// 使用指定输入、输出流执行程序。输出仍同时保留在执行结果中。
+pub fn interpret_with_io(
+    program: &CheckedProgram,
+    input: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> Result<ExecutionResult, Diagnostic> {
+    Interpreter::new(program, input, writer).execute()
+}
+
+struct Interpreter<'program, 'io> {
     checked: &'program CheckedProgram,
+    input: &'io mut dyn BufRead,
+    writer: &'io mut dyn Write,
     globals: HashMap<String, Variable>,
     frames: Vec<Frame>,
     active_functions: HashMap<String, FunctionId>,
     output: String,
 }
 
-impl<'program> Interpreter<'program> {
-    fn new(checked: &'program CheckedProgram) -> Self {
+impl<'program, 'io> Interpreter<'program, 'io> {
+    fn new(
+        checked: &'program CheckedProgram,
+        input: &'io mut dyn BufRead,
+        writer: &'io mut dyn Write,
+    ) -> Self {
         Self {
             checked,
+            input,
+            writer,
             globals: HashMap::new(),
             frames: Vec::new(),
             active_functions: HashMap::new(),
@@ -262,8 +282,29 @@ impl<'program> Interpreter<'program> {
             StatementKind::Output { values } => {
                 for value in values {
                     let value = self.evaluate(value)?;
-                    self.output.push_str(&value.to_string());
+                    self.write_output(&value.to_string(), statement.span)?;
                 }
+                Ok(Flow::Next)
+            }
+            StatementKind::ImmediateOutput { values } => {
+                for value in values {
+                    let value = self.evaluate(value)?;
+                    self.write_output(&value.to_string(), statement.span)?;
+                }
+                self.flush_output(statement.span)?;
+                Ok(Flow::Next)
+            }
+            StatementKind::Input {
+                prompt,
+                target,
+                multiline,
+            } => {
+                if let Some(prompt) = prompt {
+                    let prompt = self.evaluate(prompt)?.to_string();
+                    self.write_output(&prompt, statement.span)?;
+                }
+                self.flush_output(statement.span)?;
+                self.execute_input(target, *multiline, statement.span)?;
                 Ok(Flow::Next)
             }
             StatementKind::Step { target, operator } => {
@@ -339,6 +380,88 @@ impl<'program> Interpreter<'program> {
                     }
                 }
                 Ok(Flow::Next)
+            }
+        }
+    }
+
+    fn write_output(&mut self, text: &str, span: Span) -> RuntimeResult<()> {
+        self.writer
+            .write_all(text.as_bytes())
+            .map_err(|error| self.runtime_error(span, format!("无法写入标准输出：{error}")))?;
+        self.output.push_str(text);
+        Ok(())
+    }
+
+    fn flush_output(&mut self, span: Span) -> RuntimeResult<()> {
+        self.writer
+            .flush()
+            .map_err(|error| self.runtime_error(span, format!("无法刷新标准输出：{error}")))
+    }
+
+    fn execute_input(
+        &mut self,
+        target: &InputTarget,
+        multiline: bool,
+        span: Span,
+    ) -> RuntimeResult<()> {
+        let (value_type, array_indices) = match target {
+            InputTarget::Variable(identifier) => {
+                let value = self.read(identifier)?;
+                if matches!(value, Value::Array(_)) {
+                    return Err(self.runtime_error(identifier.span, "输入不能以整个数组为目标"));
+                }
+                (
+                    value_type_of(&value).expect("标量运行时值必须具有基础类型"),
+                    None,
+                )
+            }
+            InputTarget::ArrayElement { array, indices } => {
+                let indices = self.evaluate_indices(indices)?;
+                let value = self.read_array_part(array, &indices)?;
+                if matches!(value, Value::Array(_)) {
+                    return Err(self.runtime_error(array.span, "输入数组元素必须提供完整下标"));
+                }
+                (
+                    value_type_of(&value).expect("数组基础元素必须具有基础类型"),
+                    Some((array, indices)),
+                )
+            }
+        };
+
+        if multiline && value_type != ValueType::String {
+            return Err(self.runtime_error(span, "多行输入的目标必须是字符串位置"));
+        }
+
+        let value = if multiline {
+            let mut text = String::new();
+            self.input
+                .read_to_string(&mut text)
+                .map_err(|error| self.runtime_error(span, format!("无法读取标准输入：{error}")))?;
+            Value::String(text.replace("\r\n", "\n"))
+        } else {
+            let mut text = String::new();
+            let bytes = self
+                .input
+                .read_line(&mut text)
+                .map_err(|error| self.runtime_error(span, format!("无法读取标准输入：{error}")))?;
+            if bytes == 0 {
+                return Err(self.runtime_error(span, "标准输入已经结束"));
+            }
+            if text.ends_with('\n') {
+                text.pop();
+                if text.ends_with('\r') {
+                    text.pop();
+                }
+            }
+            parse_input_value(value_type, &text)
+                .map_err(|message| self.runtime_error(span, message))?
+        };
+
+        match target {
+            InputTarget::Variable(identifier) => self.assign(identifier, value),
+            InputTarget::ArrayElement { .. } => {
+                let (array, indices) = array_indices.expect("数组输入目标必须保留已求值下标");
+                self.assign_array_element(array, &indices, value)
             }
         }
     }
@@ -1001,6 +1124,84 @@ fn default_value(value_type: ValueType) -> Value {
     }
 }
 
+fn value_type_of(value: &Value) -> Option<ValueType> {
+    match value {
+        Value::Integer(_) => Some(ValueType::Integer),
+        Value::LongInteger(_) => Some(ValueType::LongInteger),
+        Value::Float(_) => Some(ValueType::Float),
+        Value::String(_) => Some(ValueType::String),
+        Value::Boolean(_) => Some(ValueType::Boolean),
+        Value::FunctionReference(_) | Value::Array(_) => None,
+    }
+}
+
+fn parse_input_value(value_type: ValueType, input: &str) -> Result<Value, String> {
+    if value_type == ValueType::String {
+        return Ok(Value::String(input.to_owned()));
+    }
+    let trimmed = input.trim();
+    match value_type {
+        ValueType::Integer if is_input_integer(trimmed) => {
+            trimmed.parse::<i32>().map(Value::Integer).map_err(|_| {
+                format!(
+                    "输入“{}”超出整数范围（-2147483648至2147483647）",
+                    input.escape_debug()
+                )
+            })
+        }
+        ValueType::LongInteger if is_input_integer(trimmed) => {
+            trimmed.parse::<i64>().map(Value::LongInteger).map_err(|_| {
+                format!(
+                    "输入“{}”超出长整数范围（-9223372036854775808至9223372036854775807）",
+                    input.escape_debug()
+                )
+            })
+        }
+        ValueType::Float if is_input_number(trimmed) => trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .map(Value::Float)
+            .ok_or_else(|| format!("输入“{}”超出浮点数有限范围", input.escape_debug())),
+        ValueType::Boolean if trimmed == "真" => Ok(Value::Boolean(true)),
+        ValueType::Boolean if trimmed == "假" => Ok(Value::Boolean(false)),
+        ValueType::String => unreachable!(),
+        _ => Err(format!(
+            "无法将输入“{}”转换为{}",
+            input.escape_debug(),
+            value_type_name(value_type)
+        )),
+    }
+}
+
+fn is_input_integer(input: &str) -> bool {
+    let digits = input.strip_prefix('-').unwrap_or(input);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn is_input_number(input: &str) -> bool {
+    let number = input.strip_prefix('-').unwrap_or(input);
+    if let Some((integer, fraction)) = number.split_once('.') {
+        !integer.is_empty()
+            && !fraction.is_empty()
+            && !fraction.contains('.')
+            && integer.bytes().all(|byte| byte.is_ascii_digit())
+            && fraction.bytes().all(|byte| byte.is_ascii_digit())
+    } else {
+        is_input_integer(input)
+    }
+}
+
+const fn value_type_name(value_type: ValueType) -> &'static str {
+    match value_type {
+        ValueType::Integer => "整数",
+        ValueType::LongInteger => "长整数",
+        ValueType::Float => "浮点数",
+        ValueType::String => "字符串",
+        ValueType::Boolean => "布尔",
+    }
+}
+
 fn integer_value(value: &Value) -> Option<i64> {
     match value {
         Value::Integer(value) => Some(i64::from(*value)),
@@ -1095,11 +1296,129 @@ fn values_equal(left: &Value, right: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::run;
+    use std::io::{self, Cursor, Write};
+
+    use crate::{run, run_with_io};
 
     fn run_ok(source: &str) -> super::ExecutionResult {
         run("执行测试.ranyu", source)
             .unwrap_or_else(|diagnostics| panic!("程序应成功执行：{diagnostics:#?}"))
+    }
+
+    fn run_with_input(source: &str, input: &str) -> (super::ExecutionResult, String) {
+        let mut input = Cursor::new(input.as_bytes());
+        let mut output = Vec::new();
+        let result = run_with_io("输入测试.ranyu", source, &mut input, &mut output)
+            .unwrap_or_else(|diagnostics| panic!("程序应成功执行：{diagnostics:#?}"));
+        (result, String::from_utf8(output).expect("输出应为 UTF-8"))
+    }
+
+    #[derive(Default)]
+    struct ObservedWriter {
+        bytes: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl Write for ObservedWriter {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.bytes.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn immediately_outputs_or_only_flushes_and_all_inputs_flush() {
+        let mut input = Cursor::new("内容\n".as_bytes());
+        let mut output = ObservedWriter::default();
+        let result = run_with_io(
+            "输入测试.ranyu",
+            "定义字符串变量A。\n\n\
+             输出“普通”，立即输出“立即”，立即输出，输入A，输出A。\n",
+            &mut input,
+            &mut output,
+        )
+        .expect("程序应成功");
+        assert_eq!(result.output, "普通立即内容");
+        assert_eq!(String::from_utf8(output.bytes).unwrap(), result.output);
+        assert_eq!(output.flushes, 3, "两次立即输出和一次输入都必须刷新");
+    }
+
+    #[test]
+    fn reads_scalar_values_and_flushes_prompt_output() {
+        let (result, written) = run_with_input(
+            "定义整数变量A、布尔变量B、字符串变量C。\n\n\
+             提示“整数：”，输入A，输入B，输入C，输出A、“|”、B、“|”、C。\n",
+            " 42 \n 真 \n  保留空格  \n",
+        );
+        assert_eq!(result.output, "整数：42|真|  保留空格  ");
+        assert_eq!(written, result.output);
+    }
+
+    #[test]
+    fn reads_complete_array_elements() {
+        let (result, _) = run_with_input(
+            "定义长度为2的整数数组A。\n\n\
+             输入A中下标为（2）的元素，输出A中下标为（2）的元素。\n",
+            "9\n",
+        );
+        assert_eq!(result.output, "9");
+    }
+
+    #[test]
+    fn reads_multiline_strings_until_eof_and_normalizes_crlf() {
+        let (result, _) = run_with_input(
+            "定义字符串变量正文、字符串变量剩余等于“原值”。\n\n\
+             输入多行正文，输入多行剩余，输出正文、“|”、剩余。\n",
+            "甲\r\n乙\r\n",
+        );
+        assert_eq!(result.output, "甲\n乙\n|");
+    }
+
+    #[test]
+    fn reports_eof_and_conversion_failures_without_writing() {
+        let mut empty = Cursor::new(Vec::<u8>::new());
+        let mut output = Vec::new();
+        let eof = run_with_io(
+            "输入测试.ranyu",
+            "定义字符串变量A等于“原值”，输入A。\n",
+            &mut empty,
+            &mut output,
+        )
+        .expect_err("立即 EOF 应失败");
+        assert!(eof[0].message.contains("标准输入已经结束"));
+
+        let mut invalid = Cursor::new("十二\n".as_bytes());
+        let conversion = run_with_io(
+            "输入测试.ranyu",
+            "定义整数变量A等于10，输入A。\n",
+            &mut invalid,
+            &mut output,
+        )
+        .expect_err("无效整数应失败");
+        assert!(conversion[0].message.contains("转换为整数"));
+
+        for (source, input, expected) in [
+            (
+                "定义整数变量A，输入A。\n",
+                "213124133213\n",
+                "超出整数范围（-2147483648至2147483647）",
+            ),
+            (
+                "定义长整数变量A，输入A。\n",
+                "999999999999999999999999\n",
+                "超出长整数范围",
+            ),
+        ] {
+            let mut input = Cursor::new(input.as_bytes());
+            let error = run_with_io("输入测试.ranyu", source, &mut input, &mut output)
+                .expect_err("超出范围的输入应失败");
+            assert!(error[0].message.contains(expected), "诊断：{}", error[0]);
+        }
     }
 
     #[test]

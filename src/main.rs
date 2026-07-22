@@ -100,13 +100,13 @@ fn run_file(file: OsString, mut arguments: impl Iterator<Item = OsString>) -> Ex
         }
     };
     let file_name = file.to_string_lossy().into_owned();
-    match ranyu::run(file_name, &source) {
+    let stdin = io::stdin();
+    let mut stdin = stdin.lock();
+    let stdout = io::stdout();
+    let mut stdout = stdout.lock();
+    match ranyu::run_with_io(file_name, &source, &mut stdin, &mut stdout) {
         Ok(result) => {
-            let mut stdout = io::stdout().lock();
-            if let Err(error) = stdout
-                .write_all(result.output.as_bytes())
-                .and_then(|()| stdout.flush())
-            {
+            if let Err(error) = stdout.flush() {
                 eprintln!("无法写入标准输出：{error}");
                 return ExitCode::from(1);
             }

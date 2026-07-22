@@ -6,8 +6,8 @@ use crate::{
     ast::{
         ArrayLength, ArrayLengthKind, BinaryOperator, Block, CallArgumentKind, Conditional,
         Expression, ExpressionKind, FunctionBody, FunctionSignature, Identifier, IdentifierKind,
-        Literal, Program, Statement, StatementKind, StringPart, TopLevelKind, UnaryOperator,
-        ValueType, VariableDeclaration,
+        InputTarget, Literal, Program, Statement, StatementKind, StringPart, TopLevelKind,
+        UnaryOperator, ValueType, VariableDeclaration,
     },
     diagnostic::{Diagnostic, Span},
 };
@@ -481,7 +481,7 @@ impl Analyzer {
                     }
                 }
             }
-            StatementKind::Output { values } => {
+            StatementKind::Output { values } | StatementKind::ImmediateOutput { values } => {
                 for value in values {
                     if self
                         .check_expression(value, scope)
@@ -489,6 +489,40 @@ impl Analyzer {
                     {
                         self.error(value.span, "普通输出不能直接输出数组或子数组");
                     }
+                }
+            }
+            StatementKind::Input {
+                prompt,
+                target,
+                multiline,
+            } => {
+                if let Some(prompt) = prompt
+                    && self
+                        .check_expression(prompt, scope)
+                        .is_some_and(|info| !info.is_scalar())
+                {
+                    self.error(prompt.span, "输入提示不能直接输出数组或子数组");
+                }
+                let target_type = match target {
+                    InputTarget::Variable(identifier) => {
+                        let target_type = self.resolve_writable(identifier, scope);
+                        if target_type.as_ref().is_some_and(|info| !info.is_scalar()) {
+                            self.error(identifier.span, "输入不能以整个数组为目标");
+                        }
+                        target_type
+                    }
+                    InputTarget::ArrayElement { array, indices } => {
+                        let target_type = self.check_array_access(array, indices, scope, true);
+                        if target_type.as_ref().is_some_and(|info| !info.is_scalar()) {
+                            self.error(array.span, "输入数组元素必须提供完整下标");
+                        }
+                        target_type
+                    }
+                };
+                if *multiline
+                    && target_type.is_some_and(|info| info.value_type != ValueType::String)
+                {
+                    self.error(statement.span, "多行输入的目标必须是字符串位置");
                 }
             }
             StatementKind::Expression(value) => {
@@ -1245,6 +1279,7 @@ mod tests {
             ("scope.ranyu", include_str!("../examples/scope.ranyu")),
             ("numbers.ranyu", include_str!("../examples/numbers.ranyu")),
             ("string.ranyu", include_str!("../examples/string.ranyu")),
+            ("input.ranyu", include_str!("../examples/input.ranyu")),
         ] {
             let program = parser::parse(file, source).expect("示例应通过解析");
             if let Err(diagnostics) = analyze(file, program) {
@@ -1416,6 +1451,34 @@ mod tests {
                 .filter(|error| error.message.contains("整数常量"))
                 .count()
                 >= 2
+        );
+    }
+
+    #[test]
+    fn checks_input_targets_and_multiline_types() {
+        let valid = "定义字符串变量S，定义长度为2的整数数组A。\n\n\
+                     输入多行S，输入A中下标为（1）的元素。\n";
+        let program = parser::parse("a", valid).expect("输入语法应合法");
+        analyze("a", program).expect("可写标量输入目标应合法");
+
+        let errors = diagnostics(
+            "定义整数常量C等于1、整数变量I、长度为2的整数数组A。\n\n\
+             输入C，输入A，输入多行I。\n",
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("常量“C”不能修改"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("整个数组"))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("必须是字符串位置"))
         );
     }
 }
