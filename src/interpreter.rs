@@ -1163,14 +1163,33 @@ fn parse_input_value(value_type: ValueType, input: &str) -> Result<Value, String
             .filter(|value| value.is_finite())
             .map(Value::Float)
             .ok_or_else(|| format!("输入“{}”超出浮点数有限范围", input.escape_debug())),
-        ValueType::Boolean if trimmed == "真" => Ok(Value::Boolean(true)),
-        ValueType::Boolean if trimmed == "假" => Ok(Value::Boolean(false)),
+        ValueType::Boolean => parse_input_boolean(trimmed)
+            .map(Value::Boolean)
+            .ok_or_else(|| {
+                format!(
+                    "无法将输入“{}”转换为布尔值；请输入“真”“假”“true”“false”“T”或“F”",
+                    input.escape_debug()
+                )
+            }),
         ValueType::String => unreachable!(),
         _ => Err(format!(
             "无法将输入“{}”转换为{}",
             input.escape_debug(),
             value_type_name(value_type)
         )),
+    }
+}
+
+fn parse_input_boolean(input: &str) -> Option<bool> {
+    if input == "真" || input.eq_ignore_ascii_case("true") || input.eq_ignore_ascii_case("t") {
+        Some(true)
+    } else if input == "假"
+        || input.eq_ignore_ascii_case("false")
+        || input.eq_ignore_ascii_case("f")
+    {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -1357,6 +1376,38 @@ mod tests {
         );
         assert_eq!(result.output, "整数：42|真|  保留空格  ");
         assert_eq!(written, result.output);
+    }
+
+    #[test]
+    fn accepts_documented_boolean_input_variants() {
+        for (input, expected) in [
+            ("真\n", "真"),
+            ("假\n", "假"),
+            ("T\n", "真"),
+            ("f\n", "假"),
+            ("TRUE\n", "真"),
+            ("False\n", "假"),
+            ("TrUe\n", "真"),
+            ("  false  \n", "假"),
+        ] {
+            let (result, _) = run_with_input("定义布尔变量A，输入A，输出A。\n", input);
+            assert_eq!(result.output, expected, "输入：{input:?}");
+        }
+
+        let mut invalid = Cursor::new("yes\n".as_bytes());
+        let mut output = Vec::new();
+        let error = run_with_io(
+            "输入测试.ranyu",
+            "定义布尔变量A，输入A。\n",
+            &mut invalid,
+            &mut output,
+        )
+        .expect_err("未规定的布尔别名应失败");
+        assert!(
+            error[0]
+                .message
+                .contains("请输入“真”“假”“true”“false”“T”或“F”")
+        );
     }
 
     #[test]
