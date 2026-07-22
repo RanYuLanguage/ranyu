@@ -4,10 +4,10 @@ use crate::{
     ast::{
         AdjustOperator, ArrayInitializer, ArrayLength, ArrayLengthKind, BinaryOperator, Block,
         CallArgument, CallArgumentKind, Conditional, ConditionalBranch, Expression, ExpressionKind,
-        FunctionBody, FunctionCall, FunctionSignature, Identifier, IdentifierKind, Literal,
-        Parameter, ParameterKind, Program, Spanned, Statement, StatementKind, StepOperator,
-        StringLiteral, StringPart, TopLevel, TopLevelKind, TypeNode, UnaryOperator, ValueType,
-        VariableDeclaration, VariableDeclarationKind,
+        FunctionBody, FunctionCall, FunctionSignature, Identifier, IdentifierKind, InputTarget,
+        Literal, Parameter, ParameterKind, Program, Spanned, Statement, StatementKind,
+        StepOperator, StringLiteral, StringPart, TopLevel, TopLevelKind, TypeNode, UnaryOperator,
+        ValueType, VariableDeclaration, VariableDeclarationKind,
     },
     diagnostic::{Diagnostic, Position, Span},
     lexer::{self, Keyword, Operator, Punctuation, Token, TokenKind},
@@ -311,8 +311,15 @@ impl<'tokens> Parser<'tokens> {
             }
         } else if self.at_keyword(Keyword::Assign) {
             self.parse_assignment()?
+        } else if self.at_keyword(Keyword::ImmediateOutput) {
+            self.parse_immediate_output()?
         } else if self.at_keyword(Keyword::Output) {
             self.parse_output()?
+        } else if self.at_keyword(Keyword::Prompt)
+            || self.at_keyword(Keyword::Input)
+            || self.at_keyword(Keyword::InputMultiline)
+        {
+            self.parse_input()?
         } else if self.at_keyword(Keyword::Break) {
             self.advance();
             StatementKind::Break
@@ -632,6 +639,65 @@ impl<'tokens> Parser<'tokens> {
             values.push(self.parse_expression()?);
         }
         Ok(StatementKind::Output { values })
+    }
+
+    fn parse_immediate_output(&mut self) -> ParseResult<StatementKind> {
+        self.expect_keyword(Keyword::ImmediateOutput, "立即输出语句格式错误")?;
+        let has_colon = self.consume_punctuation(Punctuation::Colon);
+        let values = if self.at_statement_boundary() {
+            if has_colon {
+                return Err(self.error_current("“立即输出：”后需要输出内容"));
+            }
+            Vec::new()
+        } else {
+            let mut values = vec![self.parse_expression()?];
+            while self.consume_punctuation(Punctuation::ArgumentSeparator) {
+                values.push(self.parse_expression()?);
+            }
+            values
+        };
+        Ok(StatementKind::ImmediateOutput { values })
+    }
+
+    fn at_statement_boundary(&self) -> bool {
+        self.at_punctuation(Punctuation::Comma)
+            || self.at_punctuation(Punctuation::FullStop)
+            || self.at_punctuation(Punctuation::Semicolon)
+            || self.at_paragraph_end()
+            || self.at_end()
+    }
+
+    fn parse_input(&mut self) -> ParseResult<StatementKind> {
+        let prompt = if self.consume_keyword(Keyword::Prompt) {
+            let value = self.parse_expression()?;
+            self.expect_punctuation(Punctuation::Comma, "输入提示后需要中文逗号“，”")?;
+            Some(value)
+        } else {
+            None
+        };
+        let multiline = if self.consume_keyword(Keyword::InputMultiline) {
+            true
+        } else {
+            self.expect_keyword(Keyword::Input, "提示后需要“输入”或“输入多行”")?;
+            false
+        };
+        let identifier = self.parse_identifier("输入后需要变量或数组元素")?;
+        let target = if self.consume_keyword(Keyword::In) {
+            self.expect_keyword(Keyword::SubscriptIs, "数组名后的“中”需要“下标为”")?;
+            let indices = self.parse_index_group()?;
+            self.expect_keyword(Keyword::ElementSuffix, "数组下标后需要“的元素”")?;
+            InputTarget::ArrayElement {
+                array: identifier,
+                indices,
+            }
+        } else {
+            InputTarget::Variable(identifier)
+        };
+        Ok(StatementKind::Input {
+            prompt,
+            target,
+            multiline,
+        })
     }
 
     fn parse_end_program(&mut self) -> ParseResult<StatementKind> {
@@ -1893,5 +1959,13 @@ mod tests {
                 .iter()
                 .any(|item| item.message.contains("声明时赋值"))
         );
+    }
+
+    #[test]
+    fn parses_both_immediate_output_forms_and_rejects_empty_colon_form() {
+        parse_ok("立即输出。立即输出“内容”。立即输出：“内容”、1。\n");
+        let diagnostics =
+            parse("错误.ranyu", "立即输出：。\n").expect_err("冒号后的立即输出内容不能省略");
+        assert!(diagnostics[0].message.contains("需要输出内容"));
     }
 }

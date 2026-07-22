@@ -144,6 +144,14 @@ pub enum StatementKind {
     Output {
         values: Vec<Expression>,
     },
+    ImmediateOutput {
+        values: Vec<Expression>,
+    },
+    Input {
+        prompt: Option<Expression>,
+        target: InputTarget,
+        multiline: bool,
+    },
     Step {
         target: Identifier,
         operator: StepOperator,
@@ -170,6 +178,16 @@ pub enum StatementKind {
     },
     InfiniteLoop {
         body: Block,
+    },
+}
+
+/// 输入只能写入普通标量变量或完整下标指定的单个数组元素。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputTarget {
+    Variable(Identifier),
+    ArrayElement {
+        array: Identifier,
+        indices: Vec<Expression>,
     },
 }
 

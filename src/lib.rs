@@ -13,6 +13,7 @@ pub mod semantic;
 
 use diagnostic::Diagnostic;
 use interpreter::ExecutionResult;
+use std::io::{BufRead, Write};
 
 /// 当前语言规范草案版本。
 pub const LANGUAGE_SPEC_VERSION: &str = "0.2";
@@ -23,4 +24,17 @@ pub fn run(file: impl Into<String>, source: &str) -> Result<ExecutionResult, Vec
     let program = parser::parse(file.clone(), source)?;
     let checked = semantic::analyze(file, program)?;
     interpreter::interpret(&checked).map_err(|diagnostic| vec![diagnostic])
+}
+
+/// 使用指定输入、输出流解析、检查并执行然语源码。
+pub fn run_with_io(
+    file: impl Into<String>,
+    source: &str,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+) -> Result<ExecutionResult, Vec<Diagnostic>> {
+    let file = file.into();
+    let program = parser::parse(file.clone(), source)?;
+    let checked = semantic::analyze(file, program)?;
+    interpreter::interpret_with_io(&checked, input, output).map_err(|diagnostic| vec![diagnostic])
 }
