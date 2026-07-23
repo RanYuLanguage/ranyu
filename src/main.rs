@@ -2,7 +2,7 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     process::{self, ExitCode},
 };
 
@@ -21,6 +21,10 @@ fn main() -> ExitCode {
 
     if command == "run" {
         return run_command(arguments);
+    }
+
+    if command == "repl" {
+        return repl_command(arguments);
     }
 
     if command == "format" {
@@ -43,6 +47,7 @@ fn print_usage() {
 
 用法：
   ranyu run <源文件>                运行然语程序
+  ranyu repl                        启动交互式解释器
   ranyu format [选项] <源文件>...   格式化然语源文件
   ranyu -h, --help                  显示此帮助信息
 
@@ -50,6 +55,53 @@ fn print_usage() {
         pkg = env!("CARGO_PKG_VERSION"),
         lang = ranyu::LANGUAGE_SPEC_VERSION
     );
+}
+
+fn repl_command(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
+    if let Some(argument) = arguments.next() {
+        if matches!(argument.to_str(), Some("-h" | "--help")) && arguments.next().is_none() {
+            println!(
+                "用法：ranyu repl\n\n\
+                 以中文句号“。”结束的源码按回车解析执行。\n\
+                 尚未以句号结束时会显示续行提示符。\n\
+                 函数头后可输入函数体，空行则确认仅声明函数。\n\
+                 主提示符下可直接输入标识符，查看类型、值或函数实现。\n\
+                 空行结束其他未完成的多行输入；EOF（通常为 Ctrl-D）退出。\n\
+                 左右方向键移动光标，上下方向键浏览本次会话历史。\n\
+                 Ctrl-C 清除当前未完成的输入。\n\
+                 “结束程序”结束当前 REPL。"
+            );
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("用法：ranyu repl");
+        return ExitCode::from(2);
+    }
+
+    println!(
+        "然语 {pkg}（语言规范 {lang}）\n\
+         输入以中文句号“。”结束的完整源码后按回车执行；使用“结束程序。”或 Ctrl-D 退出。",
+        pkg = env!("CARGO_PKG_VERSION"),
+        lang = ranyu::LANGUAGE_SPEC_VERSION,
+    );
+    let result = if io::stdin().is_terminal() {
+        ranyu::repl::run_terminal()
+    } else {
+        let stdin = io::stdin();
+        let mut input = stdin.lock();
+        let stdout = io::stdout();
+        let mut output = stdout.lock();
+        let stderr = io::stderr();
+        let mut errors = stderr.lock();
+        ranyu::repl::run(&mut input, &mut output, &mut errors)
+    };
+    match result {
+        Ok(result) if result.exit_code == 0 => ExitCode::SUCCESS,
+        Ok(result) => process::exit(result.exit_code),
+        Err(error) => {
+            eprintln!("REPL 输入输出错误：{error}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn print_format_usage() {

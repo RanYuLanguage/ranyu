@@ -90,38 +90,87 @@ pub fn interpret_with_io(
     input: &mut dyn BufRead,
     writer: &mut dyn Write,
 ) -> Result<ExecutionResult, Diagnostic> {
-    Interpreter::new(program, input, writer).execute()
+    let mut session = InterpreterSession::default();
+    session
+        .execute(program, 0, input, writer)
+        .map(|execution| execution.result)
 }
 
-struct Interpreter<'program, 'io> {
+/// 可跨多次执行保留全局变量、数组和函数的解释器会话。
+#[derive(Default)]
+pub struct InterpreterSession {
+    globals: HashMap<String, Variable>,
+    active_functions: HashMap<String, FunctionId>,
+}
+
+impl InterpreterSession {
+    /// 只执行 `first_item` 之后的顶层项目，并保留此前的运行时状态。
+    pub(crate) fn execute(
+        &mut self,
+        program: &CheckedProgram,
+        first_item: usize,
+        input: &mut dyn BufRead,
+        writer: &mut dyn Write,
+    ) -> Result<SessionExecution, Diagnostic> {
+        Interpreter::new(program, input, writer, self).execute(first_item)
+    }
+
+    pub(crate) fn inspect_variable(&self, name: &str) -> Option<String> {
+        let variable = self.globals.get(name)?;
+        let kind = if variable.is_constant {
+            "常量"
+        } else if matches!(variable.value, Value::Array(_)) {
+            "数组"
+        } else {
+            "变量"
+        };
+        Some(format!(
+            "{}{kind} {name} = {}",
+            value_type_name(variable.declared_type),
+            format_repl_value(&variable.value)
+        ))
+    }
+
+    pub(crate) fn active_function(&self, name: &str) -> Option<FunctionId> {
+        self.active_functions.get(name).copied()
+    }
+}
+
+pub(crate) struct SessionExecution {
+    pub result: ExecutionResult,
+    pub exited: bool,
+}
+
+struct Interpreter<'program, 'io, 'session> {
     checked: &'program CheckedProgram,
     input: &'io mut dyn BufRead,
     writer: &'io mut dyn Write,
-    globals: HashMap<String, Variable>,
+    globals: &'session mut HashMap<String, Variable>,
     frames: Vec<Frame>,
-    active_functions: HashMap<String, FunctionId>,
+    active_functions: &'session mut HashMap<String, FunctionId>,
     output: String,
 }
 
-impl<'program, 'io> Interpreter<'program, 'io> {
+impl<'program, 'io, 'session> Interpreter<'program, 'io, 'session> {
     fn new(
         checked: &'program CheckedProgram,
         input: &'io mut dyn BufRead,
         writer: &'io mut dyn Write,
+        session: &'session mut InterpreterSession,
     ) -> Self {
         Self {
             checked,
             input,
             writer,
-            globals: HashMap::new(),
+            globals: &mut session.globals,
             frames: Vec::new(),
-            active_functions: HashMap::new(),
+            active_functions: &mut session.active_functions,
             output: String::new(),
         }
     }
 
-    fn execute(mut self) -> Result<ExecutionResult, Diagnostic> {
-        for item in &self.checked.program.items {
+    fn execute(mut self, first_item: usize) -> Result<SessionExecution, Diagnostic> {
+        for item in self.checked.program.items.iter().skip(first_item) {
             let flow = match &item.kind {
                 TopLevelKind::AnonymousFunction(body) => self.execute_body(body)?,
                 TopLevelKind::FunctionDeclaration(signature)
@@ -135,16 +184,22 @@ impl<'program, 'io> Interpreter<'program, 'io> {
                 TopLevelKind::FunctionImplementation { .. } => Flow::Next,
             };
             if let Flow::Exit(exit_code) = flow {
-                return Ok(ExecutionResult {
-                    output: self.output,
-                    exit_code,
+                return Ok(SessionExecution {
+                    result: ExecutionResult {
+                        output: self.output,
+                        exit_code,
+                    },
+                    exited: true,
                 });
             }
         }
 
-        Ok(ExecutionResult {
-            output: self.output,
-            exit_code: 0,
+        Ok(SessionExecution {
+            result: ExecutionResult {
+                output: self.output,
+                exit_code: 0,
+            },
+            exited: false,
         })
     }
 
@@ -1071,7 +1126,7 @@ impl<'program, 'io> Interpreter<'program, 'io> {
         if let Some(frame) = self.frames.last_mut() {
             &mut frame.locals
         } else {
-            &mut self.globals
+            self.globals
         }
     }
 
@@ -1219,6 +1274,32 @@ const fn value_type_name(value_type: ValueType) -> &'static str {
         ValueType::String => "字符串",
         ValueType::Boolean => "布尔",
     }
+}
+
+fn format_repl_value(value: &Value) -> String {
+    match value {
+        Value::Array(array) => format_array_elements(&array.elements, &array.dimensions),
+        Value::String(value) => format!("“{value}”"),
+        value => value.to_string(),
+    }
+}
+
+fn format_array_elements(elements: &[Value], dimensions: &[usize]) -> String {
+    let Some((&length, remaining)) = dimensions.split_first() else {
+        return "[]".to_owned();
+    };
+    let chunk_size = remaining.iter().product::<usize>();
+    let values = (0..length)
+        .map(|index| {
+            let start = index * chunk_size;
+            if remaining.is_empty() {
+                format_repl_value(&elements[start])
+            } else {
+                format_array_elements(&elements[start..start + chunk_size], remaining)
+            }
+        })
+        .collect::<Vec<_>>();
+    format!("[{}]", values.join("、"))
 }
 
 fn integer_value(value: &Value) -> Option<i64> {
