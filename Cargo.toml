@@ -10,4 +10,5 @@ name = "ranyu"
 path = "src/main.rs"
 
 [dependencies]
+rustyline = { version = "17", default-features = false }
 unicode-general-category = "1.1"
